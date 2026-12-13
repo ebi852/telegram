@@ -1,0 +1,29 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Database & local data
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite3
+logs/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+dist/
+build/
+*.egg-info/
+
+# Tests & linters
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/

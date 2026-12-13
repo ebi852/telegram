@@ -1,0 +1,129 @@
+"""Async database manager with SQLite WAL, foreign keys, and serialized BEGIN IMMEDIATE writes."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import event
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+
+from bot.db.models import Base
+
+
+class DatabaseManager:
+    """Manages async SQLAlchemy engine, read sessions, and race-free write transactions."""
+
+    def __init__(self, database_url: str, *, echo: bool = False) -> None:
+        self.database_url = database_url
+        url = make_url(database_url)
+        self.is_sqlite = url.get_backend_name() == "sqlite"
+
+        self._sqlite_db_path: Path | None = None
+        if self.is_sqlite and url.database and url.database != ":memory:":
+            db_path = Path(url.database)
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._sqlite_db_path = db_path
+            if os.name == "posix":
+                try:
+                    os.chmod(db_path.parent, 0o700)
+                except OSError:
+                    pass
+
+        connect_args: dict[str, Any] = {}
+        if self.is_sqlite:
+            connect_args["timeout"] = 15
+
+        self.engine: AsyncEngine = create_async_engine(
+            database_url,
+            echo=echo,
+            future=True,
+            pool_pre_ping=True,
+            connect_args=connect_args,
+        )
+
+        if self.is_sqlite:
+            self._configure_sqlite_events()
+
+        self._read_session_factory = async_sessionmaker(
+            bind=self.engine,
+            class_=AsyncSession,
+            expire_on_commit=False,
+        )
+        write_bind = (
+            self.engine.execution_options(sqlite_immediate=True)
+            if self.is_sqlite
+            else self.engine
+        )
+        self._write_session_factory = async_sessionmaker(
+            bind=write_bind,
+            class_=AsyncSession,
+            expire_on_commit=False,
+        )
+        # In-process lock complements SQLite BEGIN IMMEDIATE so high-concurrency coroutines
+        # serialize cleanly without hitting SQLITE_BUSY retry storms.
+        self._sqlite_write_lock = asyncio.Lock()
+
+    def _configure_sqlite_events(self) -> None:
+        @event.listens_for(self.engine.sync_engine, "connect")
+        def _on_connect(dbapi_connection: Any, _connection_record: Any) -> None:
+            dbapi_connection.isolation_level = None
+            cursor = dbapi_connection.cursor()
+            try:
+                cursor.execute("PRAGMA journal_mode=WAL")
+                cursor.execute("PRAGMA synchronous=NORMAL")
+                cursor.execute("PRAGMA foreign_keys=ON")
+                cursor.execute("PRAGMA busy_timeout=15000")
+                cursor.execute("PRAGMA temp_store=MEMORY")
+            finally:
+                cursor.close()
+
+        @event.listens_for(self.engine.sync_engine, "begin")
+        def _on_begin(conn: Any) -> None:
+            if conn.get_execution_options().get("sqlite_immediate", False):
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
+            else:
+                conn.exec_driver_sql("BEGIN")
+
+    async def init_db(self) -> None:
+        """Create all tables if they do not exist and harden POSIX DB file permissions."""
+        async with self.engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        if self._sqlite_db_path and self._sqlite_db_path.exists() and os.name == "posix":
+            try:
+                os.chmod(self._sqlite_db_path, 0o600)
+            except OSError:
+                pass
+
+    async def dispose(self) -> None:
+        """Cleanly close database connection pool."""
+        await self.engine.dispose()
+
+    @asynccontextmanager
+    async def session(self) -> AsyncIterator[AsyncSession]:
+        """Provide a read-oriented async session."""
+        async with self._read_session_factory() as session:
+            yield session
+
+    @asynccontextmanager
+    async def write_transaction(self) -> AsyncIterator[AsyncSession]:
+        """Provide an ACID write transaction serialized against concurrent race conditions."""
+        if self.is_sqlite:
+            async with self._sqlite_write_lock:
+                async with self._write_session_factory() as session:
+                    async with session.begin():
+                        yield session
+        else:
+            async with self._write_session_factory() as session:
+                async with session.begin():
+                    yield session

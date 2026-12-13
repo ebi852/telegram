@@ -1,0 +1,92 @@
+"""Application bootstrap: wires config, logging redaction, DB, middlewares, and polling."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+
+from aiogram import Bot, Dispatcher
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import ErrorEvent
+
+from bot.config import Settings
+from bot.core.logging_setup import configure_logging
+from bot.db.seed import seed_initial_data
+from bot.services.container import ServiceContainer
+from bot.telegram.handlers import register_routers
+from bot.telegram.middlewares.auth_ban import AuthAndBanMiddleware
+from bot.telegram.middlewares.forced_join import ForcedJoinMiddleware
+from bot.telegram.middlewares.rate_limit import RateLimitMiddleware
+
+logger = logging.getLogger(__name__)
+
+
+def build_dispatcher(services: ServiceContainer) -> Dispatcher:
+    """Create a fully wired Dispatcher with security middlewares and domain routers."""
+    dp = Dispatcher(storage=MemoryStorage())
+
+    auth_mw = AuthAndBanMiddleware(services)
+    rate_mw = RateLimitMiddleware(services)
+    join_mw = ForcedJoinMiddleware(services)
+
+    # Outer middleware execution order: Auth/Ban -> Anti-Flood Rate Limit -> Forced Channel Join
+    for observer in (dp.message, dp.callback_query):
+        observer.outer_middleware(auth_mw)
+        observer.outer_middleware(rate_mw)
+        observer.outer_middleware(join_mw)
+
+    register_routers(dp)
+
+    @dp.error()
+    async def global_error_handler(event: ErrorEvent) -> bool:
+        logger.exception("Unhandled update exception: %s", type(event.exception).__name__)
+        update = event.update
+        safe_msg = "⚠️ خطای غیرمنتظره‌ای رخ داد. لطفاً لحظاتی بعد دوباره تلاش کنید یا /start را بزنید."
+        try:
+            if update.callback_query:
+                await update.callback_query.answer(safe_msg[:200], show_alert=True)
+            elif update.message:
+                await update.message.answer(safe_msg)
+        except Exception as notify_exc:
+            logger.debug("Could not deliver fallback error reply: %s", type(notify_exc).__name__)
+        return True
+
+    return dp
+
+
+async def run_bot() -> None:
+    """Initialize settings, database, seed data, and start Telegram long polling."""
+    settings = Settings()  # type: ignore[call-arg]
+    configure_logging(level=settings.log_level, secrets=settings.secrets_for_redaction())
+
+    services = ServiceContainer.build(settings)
+    await services.db.init_db()
+    await seed_initial_data(services.db, settings)
+
+    bot = Bot(
+        token=settings.bot_token.get_secret_value(),
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    dp = build_dispatcher(services)
+
+    logger.info("Bot starting up with %d admin(s) configured.", len(settings.admin_ids))
+    try:
+        await bot.delete_webhook(drop_pending_updates=True)
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+    finally:
+        await bot.session.close()
+        await services.db.dispose()
+        logger.info("Bot shut down cleanly.")
+
+
+def main() -> None:
+    try:
+        asyncio.run(run_bot())
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
