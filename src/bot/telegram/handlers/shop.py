@@ -404,3 +404,16 @@ async def cb_purchase_product(
                 await bot.send_message(chat_id=admin_id, text=admin_text, reply_markup=kb)
             except Exception as exc:
                 logger.warning("Failed to notify admin %s about order #%s: %s", admin_id, order.id, type(exc).__name__)
+
+    if result.referral_payout:
+        ref_id, bonus = result.referral_payout
+        try:
+            await bot.send_message(
+                chat_id=ref_id,
+                text=(
+                    "🤝 <b>پورسانت زیرمجموعه‌گیری جدید دریافت کردید!</b>\n\n"
+                    f"• مبلغ واریزی به کیف پول شما: <b>{format_toman(bonus)}</b>"
+                ),
+            )
+        except Exception as exc:
+            logger.debug("Could not notify referrer %s: %s", ref_id, type(exc).__name__)

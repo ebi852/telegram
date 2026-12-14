@@ -37,6 +37,7 @@ _TX_LABELS = {
     WalletTxType.PURCHASE.value: "🛒 خرید محصول",
     WalletTxType.REFUND.value: "↩️ بازگشت وجه",
     WalletTxType.GAME_REWARD.value: "🎁 جایزه مینی‌گیم",
+    WalletTxType.REFERRAL_BONUS.value: "🤝 پورسانت زیرمجموعه‌گیری",
     WalletTxType.ADMIN_CREDIT.value: "⬆️ افزایش توسط ادمین",
     WalletTxType.ADMIN_DEBIT.value: "⬇️ کسر توسط ادمین",
 }

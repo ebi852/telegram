@@ -20,6 +20,16 @@ class ProfileStates(StatesGroup):
     waiting_nickname = State()
 
 
+class CartStates(StatesGroup):
+    waiting_coupon = State()
+
+
+class TicketStates(StatesGroup):
+    waiting_subject = State()
+    waiting_body = State()
+    waiting_reply = State()
+
+
 class AdminStates(StatesGroup):
     waiting_reject_deposit_reason = State()
     waiting_fulfill_order_payload = State()
@@ -36,3 +46,6 @@ class AdminStates(StatesGroup):
     waiting_balance_adjust_data = State()
     waiting_ban_user_data = State()
     waiting_create_coupon_data = State()
+    waiting_broadcast_text = State()
+    waiting_add_trial_payloads = State()
+    waiting_ticket_reply = State()

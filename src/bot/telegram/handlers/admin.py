@@ -7,7 +7,7 @@ import logging
 from aiogram import Bot, F, Router
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import BufferedInputFile, CallbackQuery, Message
 
 from bot.core.exceptions import BotError
 from bot.core.validators import (
@@ -18,20 +18,34 @@ from bot.core.validators import (
     parse_signed_int,
     validate_text,
 )
-from bot.db.models import DeliveryMode, DepositStatus, OrderStatus, ProductCategory, User
+from bot.db.models import (
+    BroadcastAudience,
+    DeliveryMode,
+    DepositStatus,
+    OrderStatus,
+    ProductCategory,
+    TicketStatus,
+    User,
+)
 from bot.services.container import ServiceContainer
 from bot.services.shop_service import ProductWithStock
+from bot.services.user_service import UserService
 from bot.telegram.callbacks import AdminCB
 from bot.telegram.keyboards import (
+    admin_broadcast_audience_keyboard,
+    admin_broadcast_confirm_keyboard,
     admin_category_products_keyboard,
     admin_channels_keyboard,
+    admin_csv_menu_keyboard,
     admin_delivery_mode_keyboard,
     admin_deposit_review_keyboard,
     admin_menu_keyboard,
     admin_order_action_keyboard,
     admin_product_manage_keyboard,
     admin_stock_products_keyboard,
+    admin_trial_menu_keyboard,
     cancel_flow_keyboard,
+    ticket_detail_keyboard,
 )
 from bot.telegram.states import AdminStates
 
@@ -1470,4 +1484,468 @@ async def msg_ban_user(
     await message.answer(
         f"کاربر <code>{user.id}</code> با موفقیت {status_text}",
         reply_markup=admin_menu_keyboard(),
+    )
+
+
+# -------------------- CSV / Excel Exports (Gender, Nickname, Orders, Carts) --------------------
+
+
+@router.callback_query(AdminCB.filter(F.action == "csv_menu"))
+async def cb_csv_menu(
+    callback: CallbackQuery,
+    state: FSMContext,
+    services: ServiceContainer,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_cb(callback, services, is_admin):
+        return
+    await state.clear()
+    await callback.answer()
+    text = (
+        "📊 <b>خروجی گزارش‌های CSV (سازگار با اکسل و فارسی)</b>\n\n"
+        "فایل‌ها با فرمت <code>UTF-8 BOM</code> و محافظت کامل در برابر CSV Formula Injection تولید می‌شوند "
+        "و شامل نام، <b>نیک‌نیم</b>، <b>جنسیت (پسر/دختر)</b> و جزئیات خریدها و سبد خرید هستند:"
+    )
+    await _safe_edit_or_send(callback, text, reply_markup=admin_csv_menu_keyboard())
+
+
+@router.callback_query(AdminCB.filter(F.action.in_({"csv_orders", "csv_carts", "csv_users"})))
+async def cb_csv_download(
+    callback: CallbackQuery,
+    callback_data: AdminCB,
+    bot: Bot,
+    services: ServiceContainer,
+    db_user: User,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_cb(callback, services, is_admin):
+        return
+    try:
+        if callback_data.action == "csv_orders":
+            report = await services.exports.export_orders_csv(admin_id=db_user.id)
+            label = "گزارش خریدها + جنسیت و نیک‌نیم مشتریان"
+        elif callback_data.action == "csv_carts":
+            report = await services.exports.export_active_carts_csv(admin_id=db_user.id)
+            label = "گزارش سبد خریدهای فعال"
+        else:
+            report = await services.exports.export_users_csv(admin_id=db_user.id)
+            label = "گزارش کل کاربران و پروفایل‌ها"
+    except BotError as exc:
+        await callback.answer(exc.user_message[:200], show_alert=True)
+        return
+
+    await callback.answer("📥 در حال ارسال فایل CSV...")
+    chat_id = callback.message.chat.id if callback.message else db_user.id
+    doc = BufferedInputFile(report.content_bytes, filename=report.filename)
+    await bot.send_document(
+        chat_id=chat_id,
+        document=doc,
+        caption=f"📊 <b>{label}</b>\n• تعداد ردیف‌ها: <b>{report.row_count:,}</b>",
+    )
+
+
+# -------------------- Segmented Broadcast (All / Male / Female / Buyers) --------------------
+
+_AUDIENCE_LABELS = {
+    BroadcastAudience.ALL.value: "همه کاربران فعال",
+    BroadcastAudience.MALE.value: "فقط کاربران پسر 👦",
+    BroadcastAudience.FEMALE.value: "فقط کاربران دختر 👧",
+    BroadcastAudience.BUYERS.value: "فقط مشتریان خریدکرده 🛒",
+}
+
+
+@router.callback_query(AdminCB.filter(F.action == "bc_menu"))
+async def cb_broadcast_menu(
+    callback: CallbackQuery,
+    state: FSMContext,
+    services: ServiceContainer,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_cb(callback, services, is_admin):
+        return
+    await state.clear()
+    await callback.answer()
+    await _safe_edit_or_send(
+        callback,
+        "📢 <b>پیام همگانی هدفمند (Segmented Broadcast)</b>\n\n"
+        "گروه مخاطب مورد نظر را انتخاب کنید:",
+        reply_markup=admin_broadcast_audience_keyboard(),
+    )
+
+
+@router.callback_query(AdminCB.filter(F.action == "bc_pick"))
+async def cb_broadcast_pick(
+    callback: CallbackQuery,
+    callback_data: AdminCB,
+    state: FSMContext,
+    services: ServiceContainer,
+    db_user: User,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_cb(callback, services, is_admin):
+        return
+    try:
+        audience = BroadcastAudience(callback_data.extra)
+        targets = await services.broadcast.list_target_user_ids(
+            admin_id=db_user.id,
+            audience=audience,
+        )
+    except (ValueError, BotError) as exc:
+        msg = exc.user_message if isinstance(exc, BotError) else "❌ گروه مخاطب نامعتبر است."
+        await callback.answer(msg[:200], show_alert=True)
+        return
+
+    if not targets:
+        await callback.answer("⚠️ هیچ کاربری در این گروه مخاطب یافت نشد.", show_alert=True)
+        return
+
+    await state.clear()
+    await state.update_data(broadcast_audience=audience.value, broadcast_count=len(targets))
+    await state.set_state(AdminStates.waiting_broadcast_text)
+    await callback.answer()
+    label = _AUDIENCE_LABELS.get(audience.value, audience.value)
+    if callback.message:
+        await callback.message.answer(
+            f"📢 مخاطب انتخاب‌شده: <b>{label}</b> ({len(targets):,} نفر)\n\n"
+            "✍️ متن پیام همگانی را ارسال کنید (پیش از ارسال نهایی، پیش‌نمایش و تایید می‌گیرم):",
+            reply_markup=cancel_flow_keyboard(),
+        )
+
+
+@router.message(AdminStates.waiting_broadcast_text)
+async def msg_broadcast_text(
+    message: Message,
+    state: FSMContext,
+    services: ServiceContainer,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_msg(message, services, is_admin):
+        return
+    try:
+        clean_text = validate_text(
+            message.text or "", min_len=2, max_len=3500, allow_newlines=True, field_name="متن پیام همگانی"
+        )
+    except BotError as exc:
+        await message.answer(exc.user_message, reply_markup=cancel_flow_keyboard())
+        return
+
+    data = await state.get_data()
+    audience_val = str(data.get("broadcast_audience", BroadcastAudience.ALL.value))
+    count = int(data.get("broadcast_count", 0))
+    label = _AUDIENCE_LABELS.get(audience_val, audience_val)
+
+    await state.update_data(broadcast_text=clean_text)
+    await state.set_state(None)
+    await message.answer(
+        f"👀 <b>پیش‌نمایش پیام همگانی</b>\n\n"
+        f"• گروه مخاطب: <b>{label}</b> (~{count:,} نفر)\n"
+        f"• متن پیام:\n<i>{escape_html(clean_text)}</i>\n\n"
+        "آیا ارسال به این گروه را تایید می‌کنید؟",
+        reply_markup=admin_broadcast_confirm_keyboard(),
+    )
+
+
+@router.callback_query(AdminCB.filter(F.action == "bc_confirm"))
+async def cb_broadcast_confirm(
+    callback: CallbackQuery,
+    state: FSMContext,
+    bot: Bot,
+    services: ServiceContainer,
+    db_user: User,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_cb(callback, services, is_admin):
+        return
+    data = await state.get_data()
+    raw_text = data.get("broadcast_text")
+    audience_val = data.get("broadcast_audience")
+    if not raw_text or not audience_val:
+        await state.clear()
+        await callback.answer("⚠️ نشست پیام همگانی منقضی شده است.", show_alert=True)
+        return
+
+    await state.clear()
+    await callback.answer("⏳ ارسال پیام همگانی شروع شد...")
+    try:
+        report = await services.broadcast.send_broadcast(
+            bot=bot,
+            admin_id=db_user.id,
+            audience=BroadcastAudience(str(audience_val)),
+            raw_text=str(raw_text),
+        )
+    except (ValueError, BotError) as exc:
+        msg = exc.user_message if isinstance(exc, BotError) else "❌ خطا در ارسال پیام همگانی."
+        await _safe_edit_or_send(callback, msg, reply_markup=admin_menu_keyboard())
+        return
+
+    label = _AUDIENCE_LABELS.get(report.audience.value, report.audience.value)
+    await _safe_edit_or_send(
+        callback,
+        f"✅ <b>ارسال پیام همگانی به پایان رسید!</b>\n\n"
+        f"• مخاطب: <b>{label}</b>\n"
+        f"• کل هدف‌ها: <b>{report.total_targets:,}</b>\n"
+        f"• ارسال موفق: <b>{report.sent_count:,}</b>\n"
+        f"• ناموفق/بلاک‌شده: <b>{report.failed_count:,}</b>",
+        reply_markup=admin_menu_keyboard(),
+    )
+
+
+# -------------------- Admin Support Tickets --------------------
+
+
+@router.callback_query(AdminCB.filter(F.action == "open_tickets"))
+async def cb_admin_open_tickets(
+    callback: CallbackQuery,
+    state: FSMContext,
+    services: ServiceContainer,
+    db_user: User,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_cb(callback, services, is_admin):
+        return
+    await state.clear()
+    tickets = await services.tickets.list_open_tickets(admin_id=db_user.id, limit=15)
+    await callback.answer()
+    if not tickets:
+        await _safe_edit_or_send(
+            callback,
+            "✅ هیچ تیکت پشتیبانی بازی وجود ندارد.",
+            reply_markup=admin_menu_keyboard(),
+        )
+        return
+
+    if callback.message:
+        await callback.message.answer(f"🎫 <b>{len(tickets)} تیکت باز در انتظار پاسخ:</b>")
+        for ticket in tickets:
+            detail = await services.tickets.get_ticket_for_actor(
+                actor_id=db_user.id,
+                ticket_id=ticket.id,
+            )
+            owner = await services.users.get_user(ticket.user_id)
+            owner_str = (
+                f"{escape_html(UserService.display_name(owner))} ({UserService.gender_label(owner.gender)})"
+                if owner
+                else str(ticket.user_id)
+            )
+            last_msg = detail.messages[-1].body if detail.messages else ""
+            text = (
+                f"🎫 <b>تیکت #{ticket.id}</b> — <b>{escape_html(ticket.subject)}</b>\n"
+                f"• کاربر: {owner_str} (<code>{ticket.user_id}</code>)\n"
+                f"• آخرین پیام:\n<i>{escape_html(last_msg[:400])}</i>"
+            )
+            await callback.message.answer(
+                text,
+                reply_markup=ticket_detail_keyboard(ticket, is_admin=True),
+            )
+
+
+@router.callback_query(AdminCB.filter(F.action == "ticket_reply"))
+async def cb_admin_ticket_reply_start(
+    callback: CallbackQuery,
+    callback_data: AdminCB,
+    state: FSMContext,
+    services: ServiceContainer,
+    db_user: User,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_cb(callback, services, is_admin):
+        return
+    try:
+        detail = await services.tickets.get_ticket_for_actor(
+            actor_id=db_user.id,
+            ticket_id=callback_data.target_id,
+        )
+    except BotError as exc:
+        await callback.answer(exc.user_message[:200], show_alert=True)
+        return
+    if detail.ticket.status != TicketStatus.OPEN.value:
+        await callback.answer("🔒 این تیکت قبلاً بسته شده است.", show_alert=True)
+        return
+
+    await state.clear()
+    await state.update_data(admin_reply_ticket_id=detail.ticket.id)
+    await state.set_state(AdminStates.waiting_ticket_reply)
+    await callback.answer()
+    if callback.message:
+        await callback.message.answer(
+            f"💬 پاسخ خود را برای تیکت <code>#{detail.ticket.id}</code> ارسال کنید:",
+            reply_markup=cancel_flow_keyboard(),
+        )
+
+
+@router.message(AdminStates.waiting_ticket_reply)
+async def msg_admin_ticket_reply(
+    message: Message,
+    state: FSMContext,
+    bot: Bot,
+    services: ServiceContainer,
+    db_user: User,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_msg(message, services, is_admin):
+        return
+    data = await state.get_data()
+    ticket_id = int(data.get("admin_reply_ticket_id", 0))
+    try:
+        res = await services.tickets.reply_ticket(
+            actor_id=db_user.id,
+            ticket_id=ticket_id,
+            body=message.text or "",
+        )
+    except BotError as exc:
+        await message.answer(exc.user_message, reply_markup=cancel_flow_keyboard())
+        return
+
+    await state.clear()
+    await message.answer(
+        f"✅ پاسخ شما در تیکت #{res.ticket.id} ثبت و برای کاربر ارسال شد.",
+        reply_markup=admin_menu_keyboard(),
+    )
+    try:
+        await bot.send_message(
+            chat_id=res.ticket.user_id,
+            text=(
+                f"💬 <b>پاسخ پشتیبانی به تیکت #{res.ticket.id}</b>\n"
+                f"• موضوع: <b>{escape_html(res.ticket.subject)}</b>\n\n"
+                f"{escape_html(res.message.body)}"
+            ),
+            reply_markup=ticket_detail_keyboard(res.ticket, is_admin=False),
+        )
+    except Exception as exc:
+        logger.debug("Could not deliver admin ticket reply #%s to user: %s", res.ticket.id, type(exc).__name__)
+
+
+@router.callback_query(AdminCB.filter(F.action == "ticket_close"))
+async def cb_admin_ticket_close(
+    callback: CallbackQuery,
+    callback_data: AdminCB,
+    bot: Bot,
+    services: ServiceContainer,
+    db_user: User,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_cb(callback, services, is_admin):
+        return
+    try:
+        ticket = await services.tickets.close_ticket(
+            actor_id=db_user.id,
+            ticket_id=callback_data.target_id,
+        )
+    except BotError as exc:
+        await callback.answer(exc.user_message[:200], show_alert=True)
+        return
+    await callback.answer("🔒 تیکت بسته شد.")
+    await _safe_edit_or_send(
+        callback,
+        f"🔒 تیکت #{ticket.id} ({escape_html(ticket.subject)}) بسته شد.",
+        reply_markup=admin_menu_keyboard(),
+    )
+    try:
+        await bot.send_message(
+            chat_id=ticket.user_id,
+            text=f"🔒 تیکت پشتیبانی #{ticket.id} ({escape_html(ticket.subject)}) توسط پشتیبانی بسته شد.",
+        )
+    except Exception as exc:
+        logger.debug("Could not notify user of closed ticket #%s: %s", ticket.id, type(exc).__name__)
+
+
+# -------------------- Admin Free Trial Pool Management --------------------
+
+
+@router.callback_query(AdminCB.filter(F.action == "trial_menu"))
+async def cb_admin_trial_menu(
+    callback: CallbackQuery,
+    state: FSMContext,
+    services: ServiceContainer,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_cb(callback, services, is_admin):
+        return
+    await state.clear()
+    avail = await services.trials.get_available_count()
+    await callback.answer()
+    await _safe_edit_or_send(
+        callback,
+        "🎁 <b>مدیریت انبار اکانت تست رایگان VPN</b>\n\n"
+        f"• موجودی آماده تحویل (رمزنگاری‌شده): <b>{avail} عدد</b>\n\n"
+        "هر کاربر فقط یک‌بار می‌تواند از این استخر کانفیگ تست رایگان دریافت کند.",
+        reply_markup=admin_trial_menu_keyboard(),
+    )
+
+
+@router.callback_query(AdminCB.filter(F.action == "trial_add"))
+async def cb_admin_trial_add(
+    callback: CallbackQuery,
+    state: FSMContext,
+    services: ServiceContainer,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_cb(callback, services, is_admin):
+        return
+    await state.clear()
+    await state.set_state(AdminStates.waiting_add_trial_payloads)
+    await callback.answer()
+    if callback.message:
+        await callback.message.answer(
+            "🎁 <b>افزودن کانفیگ‌های تست رایگان</b>\n\n"
+            "هر کانفیگ تست را در یک خط جدا ارسال کنید (یا برای موارد چندخطی با <code>---</code> جدا کنید).\n"
+            "تمام کانفیگ‌ها پیش از ذخیره با Fernet رمزنگاری می‌شوند:",
+            reply_markup=cancel_flow_keyboard(),
+        )
+
+
+@router.message(AdminStates.waiting_add_trial_payloads)
+async def msg_admin_trial_payloads(
+    message: Message,
+    state: FSMContext,
+    services: ServiceContainer,
+    db_user: User,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_msg(message, services, is_admin):
+        return
+    raw = (message.text or "").strip()
+    if "---" in raw:
+        payloads = [b.strip() for b in raw.split("---") if b.strip()]
+    else:
+        payloads = [line.strip() for line in raw.splitlines() if line.strip()]
+    try:
+        res = await services.trials.add_trial_accounts(
+            admin_id=db_user.id,
+            raw_payloads=payloads,
+        )
+    except BotError as exc:
+        await message.answer(exc.user_message, reply_markup=cancel_flow_keyboard())
+        return
+
+    await state.clear()
+    await message.answer(
+        f"✅ انبار تست رایگان بروزرسانی شد!\n"
+        f"• اضافه‌شده (رمزنگاری‌شده): <b>{res.added_count}</b>\n"
+        f"• تکراری ردشده: <b>{res.skipped_duplicates}</b>\n"
+        f"• کل موجودی آماده: <b>{res.total_available}</b>",
+        reply_markup=admin_trial_menu_keyboard(),
+    )
+
+
+@router.callback_query(AdminCB.filter(F.action == "trial_clear"))
+async def cb_admin_trial_clear(
+    callback: CallbackQuery,
+    services: ServiceContainer,
+    db_user: User,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_cb(callback, services, is_admin):
+        return
+    try:
+        disabled = await services.trials.disable_available_trials(admin_id=db_user.id)
+    except BotError as exc:
+        await callback.answer(exc.user_message[:200], show_alert=True)
+        return
+    await callback.answer(f"🗑️ {disabled} کانفیگ تست غیرفعال شد.", show_alert=True)
+    await _safe_edit_or_send(
+        callback,
+        "🎁 <b>مدیریت انبار اکانت تست رایگان VPN</b>\n\n"
+        "• موجودی آماده تحویل: <b>0 عدد</b>",
+        reply_markup=admin_trial_menu_keyboard(),
     )

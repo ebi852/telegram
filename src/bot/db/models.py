@@ -65,8 +65,27 @@ class WalletTxType(StrEnum):
     PURCHASE = "PURCHASE"
     REFUND = "REFUND"
     GAME_REWARD = "GAME_REWARD"
+    REFERRAL_BONUS = "REFERRAL_BONUS"
     ADMIN_CREDIT = "ADMIN_CREDIT"
     ADMIN_DEBIT = "ADMIN_DEBIT"
+
+
+class TicketStatus(StrEnum):
+    OPEN = "OPEN"
+    CLOSED = "CLOSED"
+
+
+class TrialStatus(StrEnum):
+    AVAILABLE = "AVAILABLE"
+    CLAIMED = "CLAIMED"
+    DISABLED = "DISABLED"
+
+
+class BroadcastAudience(StrEnum):
+    ALL = "ALL"
+    MALE = "MALE"
+    FEMALE = "FEMALE"
+    BUYERS = "BUYERS"
 
 
 class MiniGameType(StrEnum):
@@ -95,6 +114,8 @@ class User(Base):
     full_name: Mapped[str] = mapped_column(String(255), nullable=False, default="کاربر")
     nickname: Mapped[str | None] = mapped_column(String(48), nullable=True)
     gender: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    referred_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
+    has_claimed_trial: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     balance: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     is_banned: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     ban_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -221,6 +242,7 @@ class Order(Base):
     discount_amount: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     final_price_toman: Mapped[int] = mapped_column(BigInteger, nullable=False)
     coupon_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("coupons.id", ondelete="RESTRICT"), nullable=True)
+    cart_batch_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     delivery_mode_used: Mapped[str] = mapped_column(String(24), nullable=False)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default=OrderStatus.PENDING_FULFILLMENT.value)
     encrypted_delivery_payload: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -315,3 +337,74 @@ class AuditLog(Base):
     target_id: Mapped[str] = mapped_column(String(64), nullable=False)
     details_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class CartItem(Base):
+    __tablename__ = "cart_items"
+    __table_args__ = (
+        CheckConstraint("quantity >= 1 AND quantity <= 20", name="ck_cart_item_quantity_bounds"),
+        UniqueConstraint("user_id", "product_id", name="uq_cart_user_product"),
+        Index("ix_cart_user_updated", "user_id", "updated_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    product_id: Mapped[int] = mapped_column(Integer, ForeignKey("products.id", ondelete="CASCADE"), nullable=False)
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    customer_note: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+
+
+class SupportTicket(Base):
+    __tablename__ = "support_tickets"
+    __table_args__ = (
+        Index("ix_ticket_user_status", "user_id", "status"),
+        Index("ix_ticket_status_updated", "status", "updated_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    subject: Mapped[str] = mapped_column(String(160), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default=TicketStatus.OPEN.value)
+    closed_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+
+
+class TicketMessage(Base):
+    __tablename__ = "ticket_messages"
+    __table_args__ = (
+        Index("ix_ticket_msg_ticket_created", "ticket_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ticket_id: Mapped[int] = mapped_column(Integer, ForeignKey("support_tickets.id", ondelete="CASCADE"), nullable=False)
+    sender_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    is_from_admin: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class TrialAccount(Base):
+    __tablename__ = "trial_accounts"
+    __table_args__ = (
+        Index("ix_trial_status", "status"),
+        Index(
+            "uq_trial_active_hash",
+            "payload_hash",
+            unique=True,
+            sqlite_where=text("status = 'AVAILABLE'"),
+            postgresql_where=text("status = 'AVAILABLE'"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    encrypted_payload: Mapped[str] = mapped_column(Text, nullable=False)
+    payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default=TrialStatus.AVAILABLE.value)
+    claimed_by_user_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id", ondelete="RESTRICT"), nullable=True, unique=True)
+    added_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

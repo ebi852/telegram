@@ -72,6 +72,11 @@ class Settings(BaseSettings):
     dice_cooldown_hours: int = Field(default=24, ge=1, le=168)
     dice_win_reward_toman: int = Field(default=15_000, ge=1_000, le=500_000)
 
+    referral_commission_percent: int = Field(default=10, ge=0, le=50)
+    max_cart_distinct_items: int = Field(default=10, ge=1, le=30)
+    max_cart_total_quantity: int = Field(default=20, ge=1, le=50)
+    max_open_tickets_per_user: int = Field(default=3, ge=1, le=10)
+
     rate_limit_max_requests: int = Field(default=25, ge=5, le=300)
     rate_limit_window_seconds: int = Field(default=60, ge=5, le=600)
     sensitive_rate_limit_max: int = Field(default=8, ge=2, le=100)

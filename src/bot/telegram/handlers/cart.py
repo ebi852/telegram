@@ -1,0 +1,359 @@
+"""Multi-item Shopping Cart handlers with gender/nickname coupon gate and atomic checkout."""
+
+from __future__ import annotations
+
+import logging
+
+from aiogram import Bot, F, Router
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, Message
+
+from bot.core.exceptions import BotError, ProfileIncompleteError
+from bot.core.validators import escape_html, format_toman
+from bot.db.models import OrderStatus, ProductCategory, User
+from bot.services.cart_service import CartPreview
+from bot.services.container import ServiceContainer
+from bot.services.user_service import UserService
+from bot.telegram.callbacks import CartCB
+from bot.telegram.keyboards import (
+    admin_order_action_keyboard,
+    back_home_keyboard,
+    cancel_flow_keyboard,
+    cart_keyboard,
+    gender_select_keyboard,
+)
+from bot.telegram.states import CartStates, ProfileStates
+
+logger = logging.getLogger(__name__)
+router = Router(name="cart")
+
+
+def _format_cart_text(preview: CartPreview) -> str:
+    if not preview.lines:
+        return (
+            "🛒 <b>سبد خرید شما خالی است.</b>\n\n"
+            "از بخش <b>خرید VPN</b> یا <b>خرید اکانت جمنای</b>، محصولات دلخواهتان را به سبد خرید اضافه کنید!"
+        )
+
+    lines = ["🛒 <b>سبد خرید شما</b>\n"]
+    for idx, line in enumerate(preview.lines, start=1):
+        icon = "🛡️" if line.product.category == ProductCategory.VPN.value else "✨"
+        lines.append(
+            f"{idx}. {icon} <b>{escape_html(line.product.title)}</b>\n"
+            f"   تعداد: <b>{line.cart_item.quantity}</b> × {format_toman(int(line.product.price_toman))} "
+            f"= <b>{format_toman(line.line_subtotal)}</b>"
+        )
+
+    lines.append(f"\n📦 مجموع تعداد اقلام: <b>{preview.total_quantity} عدد</b>")
+    lines.append(f"💰 جمع کل سبد: <b>{format_toman(preview.unit_total)}</b>")
+    if preview.coupon_code and preview.discount_amount > 0:
+        lines.append(
+            f"🎟️ کد تخفیف <code>{escape_html(preview.coupon_code)}</code>: "
+            f"<b>-{format_toman(preview.discount_amount)}</b>"
+        )
+        lines.append(f"💳 مبلغ نهایی قابل پرداخت: <b>{format_toman(preview.final_price)}</b>")
+
+    lines.append(f"👛 موجودی فعلی کیف پول شما: <b>{format_toman(preview.current_balance)}</b>")
+    if preview.has_sufficient_balance:
+        rem = preview.current_balance - preview.final_price
+        lines.append(f"✅ موجودی کافی است (مانده پس از پرداخت: <b>{format_toman(rem)}</b>)")
+    else:
+        lines.append(f"⚠️ موجودی کافی نیست! کمبود: <b>{format_toman(preview.shortfall)}</b>")
+
+    return "\n".join(lines)
+
+
+async def _edit_or_send(callback: CallbackQuery, text: str, reply_markup=None) -> None:
+    if callback.message:
+        try:
+            await callback.message.edit_text(text, reply_markup=reply_markup)
+            return
+        except Exception:
+            await callback.message.answer(text, reply_markup=reply_markup)
+
+
+@router.callback_query(CartCB.filter(F.action == "view"))
+async def cb_view_cart(
+    callback: CallbackQuery,
+    state: FSMContext,
+    services: ServiceContainer,
+    db_user: User,
+) -> None:
+    data = await state.get_data()
+    coupon = data.get("cart_coupon")
+    try:
+        preview = await services.cart.get_cart_preview(user_id=db_user.id, coupon_code=coupon)
+    except BotError:
+        await state.update_data(cart_coupon=None)
+        preview = await services.cart.get_cart_preview(user_id=db_user.id, coupon_code=None)
+
+    await callback.answer()
+    await _edit_or_send(
+        callback,
+        _format_cart_text(preview),
+        reply_markup=cart_keyboard(preview, min_deposit_amount=services.settings.min_deposit_amount),
+    )
+
+
+@router.callback_query(CartCB.filter(F.action == "add"))
+async def cb_add_to_cart(
+    callback: CallbackQuery,
+    callback_data: CartCB,
+    state: FSMContext,
+    services: ServiceContainer,
+    db_user: User,
+) -> None:
+    data = await state.get_data()
+    note = (
+        data.get("checkout_note")
+        if data.get("checkout_product_id") == callback_data.product_id
+        else None
+    )
+    try:
+        item = await services.cart.add_item(
+            user_id=db_user.id,
+            product_id=callback_data.product_id,
+            quantity=1,
+            customer_note=note,
+        )
+    except BotError as exc:
+        await callback.answer(exc.user_message[:200], show_alert=True)
+        return
+    await callback.answer(f"✅ به سبد خرید اضافه شد! (تعداد فعلی این محصول: {item.quantity})", show_alert=False)
+
+
+@router.callback_query(CartCB.filter(F.action.in_({"inc", "dec"})))
+async def cb_cart_adjust_qty(
+    callback: CallbackQuery,
+    callback_data: CartCB,
+    state: FSMContext,
+    services: ServiceContainer,
+    db_user: User,
+) -> None:
+    delta = 1 if callback_data.action == "inc" else -1
+    try:
+        await services.cart.update_quantity(
+            user_id=db_user.id,
+            product_id=callback_data.product_id,
+            delta=delta,
+        )
+    except BotError as exc:
+        await callback.answer(exc.user_message[:200], show_alert=True)
+        return
+
+    data = await state.get_data()
+    coupon = data.get("cart_coupon")
+    try:
+        preview = await services.cart.get_cart_preview(user_id=db_user.id, coupon_code=coupon)
+    except BotError:
+        await state.update_data(cart_coupon=None)
+        preview = await services.cart.get_cart_preview(user_id=db_user.id, coupon_code=None)
+
+    await callback.answer()
+    await _edit_or_send(
+        callback,
+        _format_cart_text(preview),
+        reply_markup=cart_keyboard(preview, min_deposit_amount=services.settings.min_deposit_amount),
+    )
+
+
+@router.callback_query(CartCB.filter(F.action == "clear"))
+async def cb_clear_cart(
+    callback: CallbackQuery,
+    state: FSMContext,
+    services: ServiceContainer,
+    db_user: User,
+) -> None:
+    await services.cart.clear_cart(user_id=db_user.id)
+    await state.update_data(cart_coupon=None)
+    preview = await services.cart.get_cart_preview(user_id=db_user.id)
+    await callback.answer("🗑️ سبد خرید خالی شد.")
+    await _edit_or_send(
+        callback,
+        _format_cart_text(preview),
+        reply_markup=cart_keyboard(preview, min_deposit_amount=services.settings.min_deposit_amount),
+    )
+
+
+@router.callback_query(CartCB.filter(F.action == "apply_coupon"))
+async def cb_cart_apply_coupon(
+    callback: CallbackQuery,
+    state: FSMContext,
+    services: ServiceContainer,
+    db_user: User,
+) -> None:
+    fresh = await services.users.get_user(db_user.id) or db_user
+    if not UserService.is_profile_complete(fresh):
+        await state.update_data(profile_return_to="cart_coupon")
+        await callback.answer()
+        if not fresh.gender:
+            await state.set_state(None)
+            if callback.message:
+                await callback.message.answer(
+                    "🎟️ <b>تکمیل سریع پروفایل برای اعمال کد تخفیف سبد خرید</b>\n\n"
+                    "ابتدا مشخص کنید <b>پسر</b> هستید یا <b>دختر</b> و یک <b>نیک‌نیم</b> برای خودتان انتخاب کنید 👇",
+                    reply_markup=gender_select_keyboard(),
+                )
+            return
+        await state.set_state(ProfileStates.waiting_nickname)
+        if callback.message:
+            await callback.message.answer(
+                "✏️ برای اعمال کد تخفیف، یک <b>نیک‌نیم (لقب دلخواه)</b> برای خودتان وارد کنید (۲ تا ۳۲ کاراکتر):",
+                reply_markup=cancel_flow_keyboard(),
+            )
+        return
+
+    await state.set_state(CartStates.waiting_coupon)
+    await callback.answer()
+    if callback.message:
+        await callback.message.answer(
+            "🎟️ کد تخفیف خود را برای اعمال روی سبد خرید ارسال کنید:",
+            reply_markup=cancel_flow_keyboard(),
+        )
+
+
+@router.callback_query(CartCB.filter(F.action == "remove_coupon"))
+async def cb_cart_remove_coupon(
+    callback: CallbackQuery,
+    state: FSMContext,
+    services: ServiceContainer,
+    db_user: User,
+) -> None:
+    await state.update_data(cart_coupon=None)
+    preview = await services.cart.get_cart_preview(user_id=db_user.id, coupon_code=None)
+    await callback.answer("کد تخفیف حذف شد.")
+    await _edit_or_send(
+        callback,
+        _format_cart_text(preview),
+        reply_markup=cart_keyboard(preview, min_deposit_amount=services.settings.min_deposit_amount),
+    )
+
+
+@router.message(CartStates.waiting_coupon)
+async def msg_cart_coupon(
+    message: Message,
+    state: FSMContext,
+    services: ServiceContainer,
+    db_user: User,
+) -> None:
+    try:
+        services.sensitive_rate_limiter.check_and_record(db_user.id, bucket="coupon")
+        preview = await services.cart.get_cart_preview(
+            user_id=db_user.id,
+            coupon_code=(message.text or "").strip(),
+        )
+    except ProfileIncompleteError:
+        await state.update_data(profile_return_to="cart_coupon")
+        await state.set_state(None)
+        await message.answer(
+            "👤 برای استفاده از کد تخفیف ابتدا جنسیت (پسر یا دختر) و نیک‌نیم خود را ثبت کنید:",
+            reply_markup=gender_select_keyboard(),
+        )
+        return
+    except BotError as exc:
+        await message.answer(exc.user_message, reply_markup=cancel_flow_keyboard())
+        return
+
+    await state.set_state(None)
+    await state.update_data(cart_coupon=preview.coupon_code)
+    await message.answer(
+        "✅ کد تخفیف روی سبد خرید اعمال شد!\n\n" + _format_cart_text(preview),
+        reply_markup=cart_keyboard(preview, min_deposit_amount=services.settings.min_deposit_amount),
+    )
+
+
+@router.callback_query(CartCB.filter(F.action == "checkout"))
+async def cb_cart_checkout(
+    callback: CallbackQuery,
+    callback_data: CartCB,
+    state: FSMContext,
+    bot: Bot,
+    services: ServiceContainer,
+    db_user: User,
+) -> None:
+    data = await state.get_data()
+    coupon = data.get("cart_coupon")
+    expected_price = callback_data.expected_price if callback_data.expected_price > 0 else None
+
+    try:
+        services.sensitive_rate_limiter.check_and_record(db_user.id, bucket="purchase")
+        res = await services.cart.checkout_cart(
+            user_id=db_user.id,
+            coupon_code=coupon,
+            expected_final_price=expected_price,
+        )
+    except BotError as exc:
+        await callback.answer(exc.user_message[:200], show_alert=True)
+        return
+
+    await state.clear()
+    await callback.answer("✅ تسویه سبد خرید با موفقیت انجام شد!")
+
+    summary_lines = [
+        f"🎉 <b>تسویه سبد خرید ({escape_html(res.cart_batch_id)}) با موفقیت انجام شد!</b>\n",
+        f"• تعداد اقلام خریداری‌شده: <b>{len(res.items)} عدد</b>",
+        f"• مبلغ کل پرداختی: <b>{format_toman(res.total_paid)}</b>",
+        f"• مانده کیف پول شما: <b>{format_toman(res.balance_after)}</b>",
+    ]
+    if res.discount_amount > 0:
+        summary_lines.append(f"• تخفیف اعمال‌شده: <b>{format_toman(res.discount_amount)}</b>")
+
+    manual_orders = []
+    auto_items = []
+    for item in res.items:
+        if item.order.status == OrderStatus.COMPLETED.value and item.delivered_plaintext:
+            auto_items.append(item)
+        else:
+            manual_orders.append(item.order)
+
+    if manual_orders:
+        summary_lines.append(
+            f"\n⏳ <b>{len(manual_orders)} مورد</b> در صف تحویل دستی ادمین ثبت شد و به‌زودی ارسال می‌شود."
+        )
+
+    if callback.message:
+        await callback.message.answer("\n".join(summary_lines), reply_markup=back_home_keyboard())
+        for auto in auto_items:
+            await callback.message.answer(
+                f"🔐 <b>تحویل آنی سفارش #{auto.order.id} — {escape_html(auto.order.product_title_snapshot)}</b>\n"
+                f"<pre><code>{escape_html(auto.delivered_plaintext)}</code></pre>"
+            )
+
+    # Notify admins for any manual items in cart
+    if manual_orders:
+        fresh_buyer = await services.users.get_user(db_user.id) or db_user
+        username_str = f"@{escape_html(fresh_buyer.username)}" if fresh_buyer.username else "ندارد"
+        profile_str = (
+            f"{escape_html(UserService.display_name(fresh_buyer))} "
+            f"({UserService.gender_label(fresh_buyer.gender)})"
+        )
+        for order in manual_orders:
+            note_str = escape_html(order.customer_note) if order.customer_note else "ندارد"
+            admin_text = (
+                f"📦 <b>سفارش جدید از سبد خرید #{order.id}</b> ({escape_html(res.cart_batch_id)})\n\n"
+                f"• دسته‌بندی: <code>{escape_html(order.product_category)}</code>\n"
+                f"• محصول: <b>{escape_html(order.product_title_snapshot)}</b>\n"
+                f"• مبلغ: <b>{format_toman(int(order.final_price_toman))}</b>\n"
+                f"• کاربر: <b>{profile_str}</b> ({username_str} | <code>{fresh_buyer.id}</code>)\n"
+                f"• یادداشت مشتری: {note_str}"
+            )
+            kb = admin_order_action_keyboard(order)
+            for admin_id in services.settings.admin_ids:
+                try:
+                    await bot.send_message(chat_id=admin_id, text=admin_text, reply_markup=kb)
+                except Exception as exc:
+                    logger.warning("Failed to notify admin %s about cart order #%s: %s", admin_id, order.id, type(exc).__name__)
+
+    # Notify referrer if commission was credited
+    if res.referral_payout:
+        ref_id, bonus = res.referral_payout
+        try:
+            await bot.send_message(
+                chat_id=ref_id,
+                text=(
+                    "🤝 <b>پورسانت زیرمجموعه‌گیری جدید دریافت کردید!</b>\n\n"
+                    f"• مبلغ واریزی به کیف پول شما: <b>{format_toman(bonus)}</b>"
+                ),
+            )
+        except Exception as exc:
+            logger.debug("Could not notify referrer %s: %s", ref_id, type(exc).__name__)

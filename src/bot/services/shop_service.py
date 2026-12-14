@@ -35,6 +35,7 @@ from bot.db.models import (
 )
 from bot.services.audit_service import record_audit
 from bot.services.coupon_service import validate_and_price_coupon_in_tx
+from bot.services.referral_service import credit_referral_commission_in_tx
 from bot.services.wallet_service import apply_balance_delta
 
 _UNSET: Any = object()
@@ -73,6 +74,7 @@ class PurchaseResult:
     delivered_plaintext: str | None
     balance_before: int
     balance_after: int
+    referral_payout: tuple[int, int] | None = None
 
 
 @dataclass(slots=True)
@@ -656,6 +658,16 @@ class ShopService:
                 claimed_item.sold_at = now
                 delivered_plaintext = self.cipher.decrypt(claimed_item.encrypted_payload)
 
+            referral_payout = await credit_referral_commission_in_tx(
+                session,
+                is_sqlite=self.db.is_sqlite,
+                buyer=user,
+                paid_amount=final_price,
+                reference_type="order",
+                reference_id=order.id,
+                commission_percent=self.settings.referral_commission_percent,
+            )
+
             await record_audit(
                 session,
                 actor_id=user_id,
@@ -676,6 +688,7 @@ class ShopService:
                 delivered_plaintext=delivered_plaintext,
                 balance_before=int(tx.balance_before),
                 balance_after=int(tx.balance_after),
+                referral_payout=referral_payout,
             )
 
     async def fulfill_manual_order(

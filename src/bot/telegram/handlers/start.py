@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from aiogram import F, Router
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
@@ -21,7 +21,7 @@ from bot.telegram.keyboards import (
     profile_menu_keyboard,
     user_orders_keyboard,
 )
-from bot.telegram.states import CheckoutStates, ProfileStates
+from bot.telegram.states import CartStates, CheckoutStates, ProfileStates
 
 router = Router(name="start")
 
@@ -74,8 +74,22 @@ async def cmd_start(
     services: ServiceContainer,
     db_user: User,
     is_admin: bool,
+    command: CommandObject | None = None,
 ) -> None:
     await state.clear()
+    # Handle safe referral deep-link: /start ref_<referrer_id>
+    args = (command.args or "").strip() if command else ""
+    msg_text = getattr(message, "text", None)
+    if not args and isinstance(msg_text, str) and " " in msg_text:
+        args = msg_text.split(" ", 1)[1].strip()
+    if args.startswith("ref_"):
+        raw_ref = args[4:].strip()
+        if raw_ref.isascii() and raw_ref.isdigit():
+            await services.referrals.bind_referrer(
+                user_id=db_user.id,
+                referrer_id=int(raw_ref),
+            )
+
     fresh_user = await services.users.get_user(db_user.id) or db_user
     await message.answer(
         _home_text(fresh_user),
@@ -184,7 +198,8 @@ async def cb_pick_gender(
 
     await callback.answer("✅ جنسیت شما ثبت شد!")
     data = await state.get_data()
-    if data.get("profile_return_to") == "coupon":
+    return_to = data.get("profile_return_to")
+    if return_to in {"coupon", "cart_coupon"}:
         if not updated.nickname:
             await state.set_state(ProfileStates.waiting_nickname)
             await _edit_or_send(
@@ -195,7 +210,10 @@ async def cb_pick_gender(
             )
             return
         await state.update_data(profile_return_to=None)
-        await state.set_state(CheckoutStates.waiting_coupon)
+        next_state = (
+            CartStates.waiting_coupon if return_to == "cart_coupon" else CheckoutStates.waiting_coupon
+        )
+        await state.set_state(next_state)
         await _edit_or_send(
             callback,
             "✅ پروفایل شما کامل شد!\n\n🎟️ حالا <b>کد تخفیف</b> خود را ارسال کنید:",
@@ -224,7 +242,8 @@ async def msg_set_nickname(
         return
 
     data = await state.get_data()
-    if data.get("profile_return_to") == "coupon":
+    return_to = data.get("profile_return_to")
+    if return_to in {"coupon", "cart_coupon"}:
         if not updated.gender:
             await state.set_state(None)
             await message.answer(
@@ -234,7 +253,10 @@ async def msg_set_nickname(
             )
             return
         await state.update_data(profile_return_to=None)
-        await state.set_state(CheckoutStates.waiting_coupon)
+        next_state = (
+            CartStates.waiting_coupon if return_to == "cart_coupon" else CheckoutStates.waiting_coupon
+        )
+        await state.set_state(next_state)
         await message.answer(
             f"✅ عالی <b>{escape_html(updated.nickname)}</b>! پروفایل شما کامل شد.\n\n"
             "🎟️ حالا <b>کد تخفیف</b> خود را ارسال کنید:",

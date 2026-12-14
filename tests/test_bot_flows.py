@@ -136,6 +136,7 @@ async def test_full_end_to_end_deposit_purchase_vpn_gemini_and_dice_journey(
 
     # 2. User runs /start
     start_msg = AsyncMock(spec=Message)
+    start_msg.text = "/start"
     start_msg.answer = AsyncMock()
     await start_handlers.cmd_start(start_msg, user_fsm, services, user_obj, False)
     assert "موجودی فعلی کیف پول شما" in start_msg.answer.call_args.args[0]

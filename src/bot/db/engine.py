@@ -109,15 +109,33 @@ class DatabaseManager:
     async def _ensure_schema_migrations(self, conn: Any) -> None:
         """Idempotently add newly introduced columns to existing databases without data loss."""
         if self.is_sqlite:
-            rows = (await conn.execute(text("PRAGMA table_info(users)"))).all()
-            existing_cols = {str(r[1]).lower() for r in rows}
-            if "nickname" not in existing_cols:
+            user_rows = (await conn.execute(text("PRAGMA table_info(users)"))).all()
+            user_cols = {str(r[1]).lower() for r in user_rows}
+            if "nickname" not in user_cols:
                 await conn.execute(text("ALTER TABLE users ADD COLUMN nickname VARCHAR(48)"))
-            if "gender" not in existing_cols:
+            if "gender" not in user_cols:
                 await conn.execute(text("ALTER TABLE users ADD COLUMN gender VARCHAR(16)"))
+            if "referred_by" not in user_cols:
+                await conn.execute(text("ALTER TABLE users ADD COLUMN referred_by BIGINT"))
+            if "has_claimed_trial" not in user_cols:
+                await conn.execute(
+                    text("ALTER TABLE users ADD COLUMN has_claimed_trial BOOLEAN NOT NULL DEFAULT 0")
+                )
+
+            order_rows = (await conn.execute(text("PRAGMA table_info(orders)"))).all()
+            order_cols = {str(r[1]).lower() for r in order_rows}
+            if "cart_batch_id" not in order_cols:
+                await conn.execute(text("ALTER TABLE orders ADD COLUMN cart_batch_id VARCHAR(32)"))
         else:
             await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS nickname VARCHAR(48)"))
             await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS gender VARCHAR(16)"))
+            await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS referred_by BIGINT"))
+            await conn.execute(
+                text("ALTER TABLE users ADD COLUMN IF NOT EXISTS has_claimed_trial BOOLEAN NOT NULL DEFAULT FALSE")
+            )
+            await conn.execute(
+                text("ALTER TABLE orders ADD COLUMN IF NOT EXISTS cart_batch_id VARCHAR(32)")
+            )
 
     async def dispose(self) -> None:
         """Cleanly close database connection pool."""

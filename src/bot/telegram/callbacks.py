@@ -34,6 +34,21 @@ class ProfileCB(CallbackData, prefix="prof"):
     value: str = ""  # MALE, FEMALE
 
 
+class CartCB(CallbackData, prefix="cart"):
+    action: str  # view, add, inc, dec, clear, apply_coupon, remove_coupon, checkout
+    product_id: int = 0
+    expected_price: int = 0
+
+
+class TicketCB(CallbackData, prefix="tkt"):
+    action: str  # menu, new, view, reply, close
+    ticket_id: int = 0
+
+
+class CommunityCB(CallbackData, prefix="com"):
+    action: str  # referral, trial_menu, claim_trial
+
+
 class AdminCB(CallbackData, prefix="adm"):
     action: str
     target_id: int = 0
