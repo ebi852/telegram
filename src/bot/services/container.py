@@ -8,6 +8,7 @@ from bot.config import Settings
 from bot.core.crypto import PayloadCipher
 from bot.core.rate_limiter import SlidingWindowRateLimiter
 from bot.db.engine import DatabaseManager
+from bot.services.admin_auth_service import AdminAuthService
 from bot.services.audit_service import AuditService
 from bot.services.broadcast_service import BroadcastService
 from bot.services.cart_service import CartService
@@ -30,6 +31,7 @@ class ServiceContainer:
     cipher: PayloadCipher
     global_rate_limiter: SlidingWindowRateLimiter
     sensitive_rate_limiter: SlidingWindowRateLimiter
+    admin_auth: AdminAuthService
     users: UserService
     wallet: WalletService
     coupons: CouponService
@@ -60,6 +62,7 @@ class ServiceContainer:
                 max_requests=settings.sensitive_rate_limit_max,
                 window_seconds=settings.sensitive_rate_limit_window_seconds,
             ),
+            admin_auth=AdminAuthService(manager, settings),
             users=UserService(manager, settings),
             wallet=WalletService(manager, settings),
             coupons=CouponService(manager, settings),

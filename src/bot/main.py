@@ -63,6 +63,11 @@ async def run_bot() -> None:
 
     services = ServiceContainer.build(settings)
     await services.db.init_db()
+    await services.db.verify_integrity()
+    # Cryptographic preflight check
+    if services.cipher.decrypt(services.cipher.encrypt("preflight")) != "preflight":
+        raise RuntimeError("Fernet encryption preflight self-check failed")
+    pinned = await services.admin_auth.load_pinned_admins()
     await seed_initial_data(services.db, settings)
 
     bot = Bot(
@@ -72,9 +77,12 @@ async def run_bot() -> None:
     dp = build_dispatcher(services)
 
     logger.info(
-        "Bot starting up with %d admin(s) configured: %s",
-        len(settings.admin_ids),
+        "Bot starting up | configured_ids=%s | configured_usernames=%s | pinned_superusers=%d | free_trial=%s | minigame_deposit_gate=%s",
         list(settings.admin_ids),
+        list(settings.admin_usernames),
+        len(pinned),
+        settings.enable_free_trial,
+        settings.minigame_require_deposit_for_cash,
     )
     try:
         await bot.delete_webhook(drop_pending_updates=True)

@@ -52,6 +52,7 @@ class Settings(BaseSettings):
 
     bot_token: SecretStr
     admin_ids: Annotated[tuple[int, ...], NoDecode] = Field(default=())
+    admin_usernames: Annotated[tuple[str, ...], NoDecode] = Field(default=())
     encryption_key: SecretStr
     database_url: str = "sqlite+aiosqlite:///./data/bot.db"
 
@@ -71,6 +72,8 @@ class Settings(BaseSettings):
     wheel_cooldown_hours: int = Field(default=24, ge=1, le=168)
     dice_cooldown_hours: int = Field(default=24, ge=1, le=168)
     dice_win_reward_toman: int = Field(default=15_000, ge=1_000, le=500_000)
+    minigame_require_deposit_for_cash: bool = True
+    enable_free_trial: bool = False
 
     referral_commission_percent: int = Field(default=10, ge=0, le=50)
     max_cart_distinct_items: int = Field(default=10, ge=1, le=30)
@@ -108,6 +111,31 @@ class Settings(BaseSettings):
                 raise ValueError("Each ADMIN_ID must be a positive Telegram user ID")
         return tuple(dict.fromkeys(ids))
 
+    @field_validator("admin_usernames", mode="before")
+    @classmethod
+    def _parse_admin_usernames(cls, value: Any) -> tuple[str, ...]:
+        if value is None or value == "":
+            return ()
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if cleaned.startswith("[") and cleaned.endswith("]"):
+                cleaned = cleaned[1:-1]
+            raw_items = [p.strip().strip('"').strip("'") for p in cleaned.split(",") if p.strip()]
+        elif isinstance(value, (list, tuple, set)):
+            raw_items = [str(v).strip() for v in value if str(v).strip()]
+        else:
+            raise ValueError("ADMIN_USERNAMES must be a comma-separated list of Telegram usernames")
+
+        normalized: list[str] = []
+        for item in raw_items:
+            uname = item.lstrip("@").strip().lower()
+            if not uname or len(uname) < 4 or len(uname) > 32 or not all(
+                ch.isascii() and (ch.isalnum() or ch == "_") for ch in uname
+            ):
+                raise ValueError(f"Invalid Telegram username in ADMIN_USERNAMES: {item!r}")
+            normalized.append(uname)
+        return tuple(dict.fromkeys(normalized))
+
     @field_validator("encryption_key")
     @classmethod
     def _validate_fernet_key(cls, value: SecretStr) -> SecretStr:
@@ -143,8 +171,10 @@ class Settings(BaseSettings):
     def _validate_relationships(self) -> Settings:
         if self.min_deposit_amount > self.max_deposit_amount:
             raise ValueError("MIN_DEPOSIT_AMOUNT cannot exceed MAX_DEPOSIT_AMOUNT")
-        if not self.admin_ids:
-            raise ValueError("At least one valid numeric Telegram ID must be set in ADMIN_IDS")
+        if not self.admin_ids and not self.admin_usernames:
+            raise ValueError(
+                "At least one superuser must be configured via ADMIN_IDS or ADMIN_USERNAMES"
+            )
         # Validate forced_channels_json eagerly
         self.parsed_forced_channels()
         return self
@@ -160,9 +190,29 @@ class Settings(BaseSettings):
             raise ValueError("FORCED_CHANNELS_JSON must be a JSON array")
         return [ForcedChannelSeed.model_validate(item) for item in data]
 
+    def _runtime_pinned_admin_ids(self) -> set[int]:
+        if not hasattr(self, "_pinned_admin_ids"):
+            object.__setattr__(self, "_pinned_admin_ids", set())
+        return self._pinned_admin_ids  # type: ignore[no-any-return]
+
+    def register_pinned_admin_id(self, user_id: int) -> None:
+        """Register a DB-pinned superuser numeric ID into runtime authorization set."""
+        if user_id > 0:
+            self._runtime_pinned_admin_ids().add(user_id)
+
+    def all_admin_ids(self) -> tuple[int, ...]:
+        """Return all active numeric superuser IDs (configured ADMIN_IDS + TOFU-pinned IDs)."""
+        return tuple(dict.fromkeys((*self.admin_ids, *sorted(self._runtime_pinned_admin_ids()))))
+
     def is_admin(self, user_id: int) -> bool:
-        """Check whether a Telegram user ID is a configured bot administrator."""
-        return user_id in self.admin_ids
+        """Check whether a Telegram user ID is an authorized superuser."""
+        return user_id in self.admin_ids or user_id in self._runtime_pinned_admin_ids()
+
+    def is_configured_admin_username(self, username: str | None) -> bool:
+        """Check whether a Telegram username is listed in ADMIN_USERNAMES (for first-time TOFU pinning)."""
+        if not username:
+            return False
+        return username.lstrip("@").strip().lower() in self.admin_usernames
 
     def secrets_for_redaction(self) -> tuple[str, ...]:
         """Return secrets that must never appear in logs."""

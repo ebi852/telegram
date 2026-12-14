@@ -325,7 +325,7 @@ async def msg_deposit_tracking(
         f"• کد پیگیری: <code>{tracking_str}</code>"
     )
     kb = admin_deposit_review_keyboard(deposit)
-    for admin_id in services.settings.admin_ids:
+    for admin_id in services.settings.all_admin_ids():
         try:
             if is_document:
                 await bot.send_document(

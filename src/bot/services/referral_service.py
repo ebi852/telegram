@@ -79,6 +79,57 @@ async def credit_referral_commission_in_tx(
     return referrer_id, bonus
 
 
+async def clawback_referral_commission_in_tx(
+    session: AsyncSession,
+    *,
+    is_sqlite: bool,
+    order_id: int,
+    admin_id: int,
+) -> tuple[int, int] | None:
+    """Claw back referral commission if a completed order is later refunded (prevents infinite money loop)."""
+    bonus_tx = await session.scalar(
+        select(WalletTransaction)
+        .where(
+            WalletTransaction.tx_type == WalletTxType.REFERRAL_BONUS.value,
+            WalletTransaction.reference_id == order_id,
+            WalletTransaction.amount > 0,
+        )
+        .limit(1)
+    )
+    if bonus_tx is None:
+        return None
+
+    referrer = await session.get(User, bonus_tx.user_id)
+    if referrer is None or int(referrer.balance) <= 0:
+        return None
+
+    clawback_amount = min(int(bonus_tx.amount), int(referrer.balance))
+    if clawback_amount <= 0:
+        return None
+
+    await apply_balance_delta(
+        session,
+        is_sqlite=is_sqlite,
+        user_id=referrer.id,
+        delta=-clawback_amount,
+        tx_type=WalletTxType.ADMIN_DEBIT,
+        description=f"برگشت پورسانت به‌علت لغو/بازگشت وجه سفارش #{order_id}",
+        reference_type="order_refund_clawback",
+        reference_id=order_id,
+        actor_id=admin_id,
+        allow_banned=True,
+    )
+    await record_audit(
+        session,
+        actor_id=admin_id,
+        action="REFERRAL_COMMISSION_CLAWBACK",
+        target_type="order",
+        target_id=order_id,
+        details={"referrer_id": referrer.id, "clawback_amount": clawback_amount},
+    )
+    return referrer.id, clawback_amount
+
+
 class ReferralService:
     """Manages immutable first-touch referral binding and referral earnings stats."""
 

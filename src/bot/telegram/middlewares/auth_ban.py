@@ -41,7 +41,10 @@ class AuthAndBanMiddleware(BaseMiddleware):
             username=tg_user.username,
             full_name=tg_user.full_name,
         )
-        is_admin = self.services.settings.is_admin(tg_user.id)
+        is_admin = await self.services.admin_auth.resolve_and_pin_superuser(
+            user_id=tg_user.id,
+            username=tg_user.username,
+        )
 
         if db_user.is_banned and not is_admin:
             reason_line = f"\nدلیل: {escape_html(db_user.ban_reason)}" if db_user.ban_reason else ""

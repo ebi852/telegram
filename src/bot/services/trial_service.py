@@ -149,7 +149,11 @@ class TrialService:
             return count
 
     async def claim_trial(self, *, user_id: int) -> TrialClaimResult:
-        """Atomically issue a one-time free trial VPN config (immune to concurrent double-claim)."""
+        """Atomically issue a one-time free trial VPN config (disabled by default to prevent free farming)."""
+        if not self.settings.enable_free_trial:
+            raise ValidationError(
+                "🔒 بخش دریافت اکانت تست رایگان توسط مدیریت غیرفعال شده است."
+            )
         async with self.db.write_transaction() as session:
             user_stmt = select(User).where(User.id == user_id)
             if not self.db.is_sqlite:

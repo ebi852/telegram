@@ -6,7 +6,7 @@ import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.config import Settings
@@ -17,7 +17,16 @@ from bot.core.exceptions import (
     ValidationError,
 )
 from bot.db.engine import DatabaseManager
-from bot.db.models import MiniGamePlay, MiniGameType, RewardType, User, WalletTxType, utcnow
+from bot.db.models import (
+    DepositRequest,
+    DepositStatus,
+    MiniGamePlay,
+    MiniGameType,
+    RewardType,
+    User,
+    WalletTxType,
+    utcnow,
+)
 from bot.services.audit_service import record_audit
 from bot.services.coupon_service import create_personal_reward_coupon_in_tx
 from bot.services.wallet_service import apply_balance_delta
@@ -74,6 +83,21 @@ class MiniGameService:
             if roll < cumulative:
                 return slot
         return WHEEL_SLOTS[0]
+
+    async def _is_cash_reward_unlocked(self, session: AsyncSession, *, user_id: int) -> bool:
+        """Prevent multi-account free-config farming: unpaid accounts win discount coupons only."""
+        if not self.settings.minigame_require_deposit_for_cash:
+            return True
+        approved_cnt = (
+            await session.scalar(
+                select(func.count(DepositRequest.id)).where(
+                    DepositRequest.user_id == user_id,
+                    DepositRequest.status == DepositStatus.APPROVED.value,
+                )
+            )
+            or 0
+        )
+        return int(approved_cnt) > 0
 
     async def _check_cooldown_in_tx(
         self,
@@ -144,8 +168,28 @@ class MiniGameService:
             slot = self._choose_wheel_slot()
             coupon_code: str | None = None
             new_balance = int(user.balance)
+            effective_reward_type = slot.reward_type
+            effective_reward_amount = slot.amount
+            cash_unlocked = await self._is_cash_reward_unlocked(session, user_id=user_id)
 
-            if slot.reward_type == RewardType.WALLET_CREDIT:
+            if slot.reward_type == RewardType.WALLET_CREDIT and not cash_unlocked:
+                # Anti-free-farming protection: unpaid accounts get a personal discount coupon instead of cash
+                effective_reward_type = RewardType.COUPON
+                effective_reward_amount = 10
+                coupon = await create_personal_reward_coupon_in_tx(
+                    session,
+                    user_id=user_id,
+                    discount_percent=10,
+                    max_discount_toman=50_000,
+                    expires_in_hours=168,
+                )
+                coupon_code = coupon.code
+                description = (
+                    f"🎉 تبریک! برنده کد تخفیف اختصاصی <b>۱۰٪</b> (تا سقف ۵۰٬۰۰۰ تومان) شدید!\n"
+                    f"کد شما: <code>{coupon.code}</code>\n"
+                    f"ℹ️ <i>جوایز نقدی کیف پول پس از اولین واریز تاییدشده برای حساب شما فعال می‌شوند.</i>"
+                )
+            elif slot.reward_type == RewardType.WALLET_CREDIT:
                 updated_user, _ = await apply_balance_delta(
                     session,
                     is_sqlite=self.db.is_sqlite,
@@ -183,8 +227,8 @@ class MiniGameService:
                 game_type=MiniGameType.LUCKY_WHEEL.value,
                 outcome=slot.label[:64],
                 dice_value=None,
-                reward_type=slot.reward_type.value,
-                reward_amount=slot.amount,
+                reward_type=effective_reward_type.value,
+                reward_amount=effective_reward_amount,
                 coupon_code=coupon_code,
             )
             session.add(play)
@@ -268,8 +312,27 @@ class MiniGameService:
 
             coupon_code: str | None = None
             new_balance = int(user.balance)
+            cash_unlocked = await self._is_cash_reward_unlocked(session, user_id=user_id)
 
-            if dice_value == 6:
+            if dice_value == 6 and not cash_unlocked:
+                reward_amount = 15
+                reward_type = RewardType.COUPON
+                outcome = "DICE_6_COUPON"
+                coupon = await create_personal_reward_coupon_in_tx(
+                    session,
+                    user_id=user_id,
+                    discount_percent=15,
+                    max_discount_toman=60_000,
+                    expires_in_hours=168,
+                )
+                coupon_code = coupon.code
+                description = (
+                    f"🎲 عدد تاس: <b>۶</b> (جک‌پات!)\n"
+                    f"🎁 برنده کد تخفیف اختصاصی <b>۱۵٪</b> (تا سقف ۶۰٬۰۰۰ تومان) شدید:\n"
+                    f"<code>{coupon.code}</code>\n"
+                    f"ℹ️ <i>جوایز نقدی کیف پول پس از اولین واریز تاییدشده برای حساب شما فعال می‌شوند.</i>"
+                )
+            elif dice_value == 6:
                 reward_amount = self.settings.dice_win_reward_toman
                 reward_type = RewardType.WALLET_CREDIT
                 outcome = "DICE_6_JACKPOT"

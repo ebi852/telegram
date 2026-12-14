@@ -265,7 +265,7 @@ async def test_referral_system_commission_and_anti_fraud_guards(
     # Circular loop (invited tries to refer referrer) blocked!
     assert await services.referrals.bind_referrer(user_id=referrer, referrer_id=invited) is False
 
-    # Purchase by invited user credits 10% referral bonus atomically to referrer!
+    # Purchase by invited user (auto-completed) credits 10% referral bonus atomically to referrer!
     await services.wallet.admin_adjust_balance(
         admin_id=admin, target_user_id=invited, delta=300_000, reason="fund"
     )
@@ -275,7 +275,12 @@ async def test_referral_system_commission_and_anti_fraud_guards(
         title="Ref VPN",
         description="d",
         price_toman=200_000,
-        delivery_mode=DeliveryMode.MANUAL,
+        delivery_mode=DeliveryMode.AUTO_STOCK,
+    )
+    await services.shop.add_inventory_items(
+        admin_id=admin,
+        product_id=prod.id,
+        raw_payloads=["vless://ref-completed-1@node.local:443", "vless://ref-completed-2@node.local:443"],
     )
     purchase = await services.shop.purchase_product(user_id=invited, product_id=prod.id)
     assert purchase.referral_payout == (referrer, 20_000)
@@ -389,6 +394,8 @@ async def test_free_trial_encryption_at_rest_and_race_conditions(
 ) -> None:
     admin = seeded_users["admin"]
     user_a = seeded_users["user_a"]
+    # Explicitly enable free trial to verify encryption & concurrency when admin opts in
+    object.__setattr__(services.settings, "enable_free_trial", True)
 
     # Non-admin blocked from adding/clearing trials
     with pytest.raises(AuthorizationError):

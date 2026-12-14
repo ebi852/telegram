@@ -49,3 +49,4 @@ class AdminStates(StatesGroup):
     waiting_broadcast_text = State()
     waiting_add_trial_payloads = State()
     waiting_ticket_reply = State()
+    waiting_inspect_user_query = State()

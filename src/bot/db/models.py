@@ -408,3 +408,14 @@ class TrialAccount(Base):
     added_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class AdminBinding(Base):
+    """Immutable TOFU pinning of configured superuser usernames (@ebi852, @T_Mousavi84) to numeric Telegram IDs."""
+
+    __tablename__ = "admin_bindings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    username_lower: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    telegram_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, unique=True, index=True)
+    bound_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)

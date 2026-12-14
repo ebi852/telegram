@@ -1509,7 +1509,9 @@ async def cb_csv_menu(
     await _safe_edit_or_send(callback, text, reply_markup=admin_csv_menu_keyboard())
 
 
-@router.callback_query(AdminCB.filter(F.action.in_({"csv_orders", "csv_carts", "csv_users"})))
+@router.callback_query(
+    AdminCB.filter(F.action.in_({"csv_orders", "csv_carts", "csv_users", "csv_deposits", "csv_ledger"}))
+)
 async def cb_csv_download(
     callback: CallbackQuery,
     callback_data: AdminCB,
@@ -1527,9 +1529,15 @@ async def cb_csv_download(
         elif callback_data.action == "csv_carts":
             report = await services.exports.export_active_carts_csv(admin_id=db_user.id)
             label = "گزارش سبد خریدهای فعال"
-        else:
+        elif callback_data.action == "csv_users":
             report = await services.exports.export_users_csv(admin_id=db_user.id)
             label = "گزارش کل کاربران و پروفایل‌ها"
+        elif callback_data.action == "csv_deposits":
+            report = await services.exports.export_deposits_csv(admin_id=db_user.id)
+            label = "گزارش تمام واریزی‌ها و رسیدها"
+        else:
+            report = await services.exports.export_ledger_csv(admin_id=db_user.id)
+            label = "گزارش دفتر کل تراکنش‌های مالی (Ledger)"
     except BotError as exc:
         await callback.answer(exc.user_message[:200], show_alert=True)
         return
@@ -1542,6 +1550,135 @@ async def cb_csv_download(
         document=doc,
         caption=f"📊 <b>{label}</b>\n• تعداد ردیف‌ها: <b>{report.row_count:,}</b>",
     )
+
+
+@router.callback_query(AdminCB.filter(F.action == "db_backup"))
+async def cb_db_backup(
+    callback: CallbackQuery,
+    bot: Bot,
+    services: ServiceContainer,
+    db_user: User,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_cb(callback, services, is_admin):
+        return
+    try:
+        backup = await services.exports.export_sqlite_backup(admin_id=db_user.id)
+    except BotError as exc:
+        await callback.answer(exc.user_message[:200], show_alert=True)
+        return
+
+    await callback.answer("📦 در حال ارسال بکاپ کامل دیتابیس...")
+    chat_id = callback.message.chat.id if callback.message else db_user.id
+    size_kb = backup.size_bytes / 1024
+    doc = BufferedInputFile(backup.content_bytes, filename=backup.filename)
+    await bot.send_document(
+        chat_id=chat_id,
+        document=doc,
+        caption=(
+            f"📦 <b>بکاپ کامل و یکپارچه دیتابیس SQLite</b>\n"
+            f"• حجم فایل: <b>{size_kb:.1f} کیلوبایت</b>\n"
+            f"🔐 <i>محتوای انبارها و سفارش‌ها در این فایل با Fernet رمزنگاری شده‌اند.</i>"
+        ),
+    )
+
+
+@router.callback_query(AdminCB.filter(F.action == "inspect_user"))
+async def cb_inspect_user_start(
+    callback: CallbackQuery,
+    state: FSMContext,
+    services: ServiceContainer,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_cb(callback, services, is_admin):
+        return
+    await state.clear()
+    await state.set_state(AdminStates.waiting_inspect_user_query)
+    await callback.answer()
+    if callback.message:
+        await callback.message.answer(
+            "🔍 <b>جستجوی پرونده کامل کاربر</b>\n\n"
+            "آیدی عددی یا <code>@یوزرنیم</code> کاربر را ارسال کنید:",
+            reply_markup=cancel_flow_keyboard(),
+        )
+
+
+@router.message(AdminStates.waiting_inspect_user_query)
+async def msg_inspect_user_query(
+    message: Message,
+    state: FSMContext,
+    services: ServiceContainer,
+    db_user: User,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_msg(message, services, is_admin):
+        return
+    try:
+        dossier = await services.users.get_user_dossier(
+            admin_id=db_user.id,
+            query=(message.text or "").strip(),
+        )
+    except BotError as exc:
+        await message.answer(exc.user_message, reply_markup=cancel_flow_keyboard())
+        return
+
+    await state.clear()
+    u = dossier.user
+    uname = f"@{escape_html(u.username)}" if u.username else "ندارد"
+    nick = escape_html(u.nickname) if u.nickname else "ندارد"
+    ban_str = f"🚫 مسدود ({escape_html(u.ban_reason or 'بدون توضیح')})" if u.is_banned else "🟢 فعال"
+    lines = [
+        f"🔍 <b>پرونده کامل کاربر <code>{u.id}</code></b>\n",
+        f"• نام تلگرام: <b>{escape_html(u.full_name)}</b> ({uname})",
+        f"• نیک‌نیم: <b>{nick}</b> | جنسیت: <b>{UserService.gender_label(u.gender)}</b>",
+        f"• وضعیت حساب: {ban_str}",
+        f"• موجودی فعلی: <b>{format_toman(dossier.wallet.balance)}</b>",
+        f"• کل واریزهای تاییدشده: <b>{format_toman(dossier.wallet.total_deposited)}</b> ({dossier.approved_deposits_count} مورد)",
+        f"• کل خریدها: <b>{format_toman(dossier.wallet.total_spent)}</b>",
+        f"• معرف: <code>{u.referred_by or 'ندارد'}</code> | زیرمجموعه‌ها: <b>{dossier.referrals_count} نفر</b>",
+    ]
+    if dossier.active_cart_lines:
+        lines.append("\n🛒 <b>اقلام سبد خرید فعال:</b>")
+        for title, qty in dossier.active_cart_lines:
+            lines.append(f"• {escape_html(title)} (×{qty})")
+    if dossier.recent_orders:
+        lines.append("\n📦 <b>آخرین سفارش‌ها:</b>")
+        for order in dossier.recent_orders[:6]:
+            lines.append(
+                f"• #{order.id} [{escape_html(order.product_category)}] {escape_html(order.product_title_snapshot[:30])} — "
+                f"{format_toman(int(order.final_price_toman))} ({escape_html(order.status)})"
+            )
+    await message.answer("\n".join(lines), reply_markup=admin_csv_menu_keyboard())
+
+
+@router.callback_query(AdminCB.filter(F.action == "superusers"))
+async def cb_superuser_status(
+    callback: CallbackQuery,
+    services: ServiceContainer,
+    db_user: User,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_cb(callback, services, is_admin):
+        return
+    summary = await services.admin_auth.get_status_summary(admin_id=db_user.id)
+    binding_map = {b.username_lower: int(b.telegram_user_id) for b in summary.bindings}
+    lines = ["👑 <b>وضعیت سوپریوزرهای مجاز سیستم</b>\n"]
+    if summary.configured_usernames:
+        lines.append("🔐 <b>سوپریوزرهای یوزرنیم (TOFU Pinned):</b>")
+        for uname in summary.configured_usernames:
+            pinned_uid = binding_map.get(uname)
+            if pinned_uid:
+                lines.append(f"• <code>@{escape_html(uname)}</code> — 🟢 پین دائم روی آیدی <code>{pinned_uid}</code>")
+            else:
+                lines.append(f"• <code>@{escape_html(uname)}</code> — 🟡 در انتظار اولین /start برای پین دائم")
+    if summary.configured_ids:
+        ids_str = ", ".join(f"<code>{uid}</code>" for uid in summary.configured_ids)
+        lines.append(f"\n🆔 <b>آیدی‌های عددی ثابت (ADMIN_IDS):</b> {ids_str}")
+    lines.append(
+        "\n🛡️ <i>پس از اولین ورود هر سوپریوزر، آیدی عددی واقعی اکانت او قفل دائم می‌شود تا حتی در صورت تغییر یوزرنیم، هیچ فرد دیگری نتواند با آن یوزرنیم دسترسی بگیرد.</i>"
+    )
+    await callback.answer()
+    await _safe_edit_or_send(callback, "\n".join(lines), reply_markup=admin_csv_menu_keyboard())
 
 
 # -------------------- Segmented Broadcast (All / Male / Female / Buyers) --------------------

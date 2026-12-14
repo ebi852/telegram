@@ -575,15 +575,28 @@ class CartService:
                     )
                 )
 
-            referral_payout = await credit_referral_commission_in_tx(
-                session,
-                is_sqlite=self.db.is_sqlite,
-                buyer=user,
-                paid_amount=final_price,
-                reference_type="cart",
-                reference_id=first_order_id,
-                commission_percent=self.settings.referral_commission_percent,
+            # Credit referral commission ONLY for auto-completed items right now
+            # (manual items credit commission when admin fulfills them — closes referral-refund exploit!)
+            completed_paid_total = sum(
+                int(d.order.final_price_toman)
+                for d in delivered_items
+                if d.order.status == OrderStatus.COMPLETED.value
             )
+            completed_ref_id = next(
+                (d.order.id for d in delivered_items if d.order.status == OrderStatus.COMPLETED.value),
+                first_order_id,
+            )
+            referral_payout = None
+            if completed_paid_total > 0:
+                referral_payout = await credit_referral_commission_in_tx(
+                    session,
+                    is_sqlite=self.db.is_sqlite,
+                    buyer=user,
+                    paid_amount=completed_paid_total,
+                    reference_type="order",
+                    reference_id=completed_ref_id,
+                    commission_percent=self.settings.referral_commission_percent,
+                )
 
             # Clear cart after successful checkout
             await session.execute(delete(CartItem).where(CartItem.user_id == user_id))

@@ -67,6 +67,18 @@ async def test_dice_toctou_concurrent_spam_only_calls_send_dice_once(
     user_obj = await services.users.get_user(uid)
     assert user_obj is not None
 
+    # Unlock cash dice reward for uid via a real approved deposit
+    dep = (
+        await services.wallet.create_deposit_request(
+            user_id=uid,
+            amount=50_000,
+            receipt_file_id="toctou_dice_file",
+            receipt_file_unique_id="toctou_dice_uniq",
+            tracking_code="TOCTOU-DICE-1",
+        )
+    ).deposit
+    await services.wallet.approve_deposit(admin_id=seeded_users["admin"], deposit_id=dep.id)
+
     # 1. Verify lock is released cleanly if Telegram send_dice raises an exception
     flaky_bot = SlowDiceBot(dice_value=6, fail_once=True)
     cb_err = AsyncMock(spec=CallbackQuery)
@@ -76,7 +88,7 @@ async def test_dice_toctou_concurrent_spam_only_calls_send_dice_once(
     with pytest.raises(RuntimeError):
         await minigame_handlers.cb_play_dice(cb_err, flaky_bot, services, user_obj)
     assert uid not in services.minigames._in_flight_dice_users
-    assert (await services.users.get_user(uid)).balance == 0
+    assert (await services.users.get_user(uid)).balance == 50_000
 
     # Reset sensitive rate limiter so all 8 concurrent attempts test the TOCTOU lock directly
     services.sensitive_rate_limiter.reset_user(uid)
@@ -96,7 +108,7 @@ async def test_dice_toctou_concurrent_spam_only_calls_send_dice_once(
     )
 
     assert slow_bot.send_dice_calls == 1
-    assert (await services.users.get_user(uid)).balance == services.settings.dice_win_reward_toman
+    assert (await services.users.get_user(uid)).balance == 50_000 + services.settings.dice_win_reward_toman
     assert uid not in services.minigames._in_flight_dice_users
 
 

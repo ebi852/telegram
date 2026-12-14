@@ -57,13 +57,24 @@ async def test_lucky_dice_outcomes_and_anti_spoof_guards(
                 user_id=uid_a, dice_value=bad_val, is_server_issued=True
             )
 
-    # Roll 6 -> Jackpot wallet credit
+    # Roll 6 -> Jackpot wallet credit (unlock cash reward with an approved deposit first)
+    dep = (
+        await services.wallet.create_deposit_request(
+            user_id=uid_a,
+            amount=50_000,
+            receipt_file_id="dice_cash_unlock_file",
+            receipt_file_unique_id="dice_cash_unlock_uniq",
+            tracking_code="DICE-UNLOCK-1",
+        )
+    ).deposit
+    await services.wallet.approve_deposit(admin_id=admin, deposit_id=dep.id)
+
     res_six = await services.minigames.resolve_lucky_dice(
         user_id=uid_a, dice_value=6, is_server_issued=True
     )
     assert res_six.play.reward_type == RewardType.WALLET_CREDIT.value
-    assert res_six.new_balance == services.settings.dice_win_reward_toman
-    assert (await services.users.get_user(uid_a)).balance == services.settings.dice_win_reward_toman
+    assert res_six.new_balance == 50_000 + services.settings.dice_win_reward_toman
+    assert (await services.users.get_user(uid_a)).balance == 50_000 + services.settings.dice_win_reward_toman
 
     # Cooldown prevents immediate replay
     with pytest.raises(CooldownActiveError):

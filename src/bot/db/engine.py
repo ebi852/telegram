@@ -137,6 +137,19 @@ class DatabaseManager:
                 text("ALTER TABLE orders ADD COLUMN IF NOT EXISTS cart_batch_id VARCHAR(32)")
             )
 
+    async def verify_integrity(self) -> None:
+        """Run startup security & storage integrity check (SQLite PRAGMA integrity_check & FK)."""
+        async with self.engine.connect() as conn:
+            if self.is_sqlite:
+                integrity = await conn.scalar(text("PRAGMA integrity_check"))
+                fk_status = await conn.scalar(text("PRAGMA foreign_keys"))
+                if str(integrity).lower() != "ok":
+                    raise RuntimeError(f"SQLite integrity_check failed: {integrity}")
+                if int(fk_status or 0) != 1:
+                    raise RuntimeError("SQLite PRAGMA foreign_keys is not enabled")
+            else:
+                await conn.scalar(text("SELECT 1"))
+
     async def dispose(self) -> None:
         """Cleanly close database connection pool."""
         await self.engine.dispose()

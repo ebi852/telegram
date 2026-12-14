@@ -238,7 +238,7 @@ async def msg_ticket_body(
         f"💬 پیام:\n{escape_html(detail.messages[0].body)}"
     )
     kb = ticket_detail_keyboard(detail.ticket, is_admin=True)
-    for admin_id in services.settings.admin_ids:
+    for admin_id in services.settings.all_admin_ids():
         try:
             await bot.send_message(chat_id=admin_id, text=admin_text, reply_markup=kb)
         except Exception as exc:
@@ -336,7 +336,7 @@ async def msg_ticket_user_reply(
         f"{escape_html(res.message.body)}"
     )
     kb = ticket_detail_keyboard(res.ticket, is_admin=True)
-    for admin_id in services.settings.admin_ids:
+    for admin_id in services.settings.all_admin_ids():
         try:
             await bot.send_message(chat_id=admin_id, text=admin_text, reply_markup=kb)
         except Exception as exc:

@@ -35,7 +35,10 @@ from bot.db.models import (
 )
 from bot.services.audit_service import record_audit
 from bot.services.coupon_service import validate_and_price_coupon_in_tx
-from bot.services.referral_service import credit_referral_commission_in_tx
+from bot.services.referral_service import (
+    clawback_referral_commission_in_tx,
+    credit_referral_commission_in_tx,
+)
 from bot.services.wallet_service import apply_balance_delta
 
 _UNSET: Any = object()
@@ -658,15 +661,17 @@ class ShopService:
                 claimed_item.sold_at = now
                 delivered_plaintext = self.cipher.decrypt(claimed_item.encrypted_payload)
 
-            referral_payout = await credit_referral_commission_in_tx(
-                session,
-                is_sqlite=self.db.is_sqlite,
-                buyer=user,
-                paid_amount=final_price,
-                reference_type="order",
-                reference_id=order.id,
-                commission_percent=self.settings.referral_commission_percent,
-            )
+            referral_payout = None
+            if order.status == OrderStatus.COMPLETED.value:
+                referral_payout = await credit_referral_commission_in_tx(
+                    session,
+                    is_sqlite=self.db.is_sqlite,
+                    buyer=user,
+                    paid_amount=final_price,
+                    reference_type="order",
+                    reference_id=order.id,
+                    commission_percent=self.settings.referral_commission_percent,
+                )
 
             await record_audit(
                 session,
@@ -724,6 +729,18 @@ class ShopService:
             order.fulfilled_by = admin_id
             order.fulfilled_at = utcnow()
 
+            buyer = await session.get(User, order.user_id)
+            if buyer is not None:
+                await credit_referral_commission_in_tx(
+                    session,
+                    is_sqlite=self.db.is_sqlite,
+                    buyer=buyer,
+                    paid_amount=int(order.final_price_toman),
+                    reference_type="order",
+                    reference_id=order.id,
+                    commission_percent=self.settings.referral_commission_percent,
+                )
+
             await record_audit(
                 session,
                 actor_id=admin_id,
@@ -775,6 +792,14 @@ class ShopService:
                 reference_id=order.id,
                 actor_id=admin_id,
                 allow_banned=True,
+            )
+
+            # Anti-exploit: automatically claw back any referral bonus paid on this order
+            await clawback_referral_commission_in_tx(
+                session,
+                is_sqlite=self.db.is_sqlite,
+                order_id=order.id,
+                admin_id=admin_id,
             )
 
             await record_audit(

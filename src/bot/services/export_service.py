@@ -2,17 +2,30 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
+import sqlite3
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 
 from sqlalchemy import func, select
 
 from bot.config import Settings
-from bot.core.exceptions import AuthorizationError
+from bot.core.exceptions import AuthorizationError, ValidationError
 from bot.db.engine import DatabaseManager
-from bot.db.models import CartItem, Order, Product, User, UserGender, utcnow
+from bot.db.models import (
+    CartItem,
+    DepositRequest,
+    Order,
+    Product,
+    User,
+    UserGender,
+    WalletTransaction,
+    utcnow,
+)
 from bot.services.audit_service import record_audit
 
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "|")
@@ -50,6 +63,13 @@ class CsvReport:
     filename: str
     content_bytes: bytes
     row_count: int
+
+
+@dataclass(slots=True)
+class DbBackupReport:
+    filename: str
+    content_bytes: bytes
+    size_bytes: int
 
 
 class ExportService:
@@ -302,5 +322,180 @@ class ExportService:
                 target_type="export",
                 target_id="users",
                 details={"rows": report.row_count},
+            )
+        return report
+
+    async def export_deposits_csv(self, *, admin_id: int) -> CsvReport:
+        """Export all card-to-card deposit requests joined with customer profile info."""
+        if not self.settings.is_admin(admin_id):
+            raise AuthorizationError()
+
+        async with self.db.session() as session:
+            result = (
+                await session.execute(
+                    select(DepositRequest, User)
+                    .join(User, DepositRequest.user_id == User.id)
+                    .order_by(DepositRequest.id.desc())
+                )
+            ).all()
+
+        headers = [
+            "deposit_id",
+            "created_at_utc",
+            "reviewed_at_utc",
+            "user_id",
+            "username",
+            "full_name",
+            "nickname",
+            "gender",
+            "amount_toman",
+            "status",
+            "tracking_code",
+            "reviewed_by",
+            "admin_note",
+        ]
+        rows: list[list[object]] = []
+        for dep, user in result:
+            rows.append(
+                [
+                    dep.id,
+                    _fmt_dt(dep.created_at),
+                    _fmt_dt(dep.reviewed_at),
+                    user.id,
+                    f"@{user.username}" if user.username else "",
+                    user.full_name,
+                    user.nickname or "",
+                    _gender_persian(user.gender),
+                    int(dep.amount),
+                    dep.status,
+                    dep.tracking_code or "",
+                    dep.reviewed_by or "",
+                    dep.admin_note or "",
+                ]
+            )
+
+        stamp = utcnow().strftime("%Y%m%d_%H%M%S")
+        report = CsvReport(
+            filename=f"deposits_history_{stamp}.csv",
+            content_bytes=self._build_csv_bytes(headers, rows),
+            row_count=len(rows),
+        )
+        async with self.db.write_transaction() as session:
+            await record_audit(
+                session,
+                actor_id=admin_id,
+                action="CSV_EXPORTED",
+                target_type="export",
+                target_id="deposits",
+                details={"rows": report.row_count},
+            )
+        return report
+
+    async def export_ledger_csv(self, *, admin_id: int) -> CsvReport:
+        """Export the complete immutable wallet transaction ledger."""
+        if not self.settings.is_admin(admin_id):
+            raise AuthorizationError()
+
+        async with self.db.session() as session:
+            result = (
+                await session.execute(
+                    select(WalletTransaction, User)
+                    .join(User, WalletTransaction.user_id == User.id)
+                    .order_by(WalletTransaction.id.desc())
+                )
+            ).all()
+
+        headers = [
+            "tx_id",
+            "created_at_utc",
+            "user_id",
+            "username",
+            "nickname",
+            "gender",
+            "tx_type",
+            "amount_toman",
+            "balance_before",
+            "balance_after",
+            "reference_type",
+            "reference_id",
+            "description",
+            "actor_id",
+        ]
+        rows: list[list[object]] = []
+        for tx, user in result:
+            rows.append(
+                [
+                    tx.id,
+                    _fmt_dt(tx.created_at),
+                    user.id,
+                    f"@{user.username}" if user.username else "",
+                    user.nickname or "",
+                    _gender_persian(user.gender),
+                    tx.tx_type,
+                    int(tx.amount),
+                    int(tx.balance_before),
+                    int(tx.balance_after),
+                    tx.reference_type or "",
+                    tx.reference_id or "",
+                    tx.description,
+                    tx.actor_id or "",
+                ]
+            )
+
+        stamp = utcnow().strftime("%Y%m%d_%H%M%S")
+        report = CsvReport(
+            filename=f"wallet_ledger_{stamp}.csv",
+            content_bytes=self._build_csv_bytes(headers, rows),
+            row_count=len(rows),
+        )
+        async with self.db.write_transaction() as session:
+            await record_audit(
+                session,
+                actor_id=admin_id,
+                action="CSV_EXPORTED",
+                target_type="export",
+                target_id="ledger",
+                details={"rows": report.row_count},
+            )
+        return report
+
+    @staticmethod
+    def _create_online_sqlite_snapshot(source_path: Path) -> bytes:
+        """Create a transactionally consistent snapshot using SQLite's online backup API."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest_path = Path(tmpdir) / "backup.db"
+            src_conn = sqlite3.connect(f"file:{source_path.as_posix()}?mode=ro", uri=True, timeout=15)
+            dst_conn = sqlite3.connect(dest_path)
+            try:
+                src_conn.backup(dst_conn)
+            finally:
+                dst_conn.close()
+                src_conn.close()
+            return dest_path.read_bytes()
+
+    async def export_sqlite_backup(self, *, admin_id: int) -> DbBackupReport:
+        """Create and return a consistent full SQLite database backup for a superuser."""
+        if not self.settings.is_admin(admin_id):
+            raise AuthorizationError()
+        if not self.db.is_sqlite or self.db._sqlite_db_path is None or not self.db._sqlite_db_path.exists():
+            raise ValidationError(
+                "❌ بکاپ مستقیم فایل فقط برای دیتابیس فایل SQLite فعال است (برای PostgreSQL از pg_dump استفاده کنید)."
+            )
+
+        data = await asyncio.to_thread(self._create_online_sqlite_snapshot, self.db._sqlite_db_path)
+        stamp = utcnow().strftime("%Y%m%d_%H%M%S")
+        report = DbBackupReport(
+            filename=f"bot_db_backup_{stamp}.db",
+            content_bytes=data,
+            size_bytes=len(data),
+        )
+        async with self.db.write_transaction() as session:
+            await record_audit(
+                session,
+                actor_id=admin_id,
+                action="DB_BACKUP_EXPORTED",
+                target_type="database",
+                target_id=report.filename,
+                details={"size_bytes": report.size_bytes},
             )
         return report

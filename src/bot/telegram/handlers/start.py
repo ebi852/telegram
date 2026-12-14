@@ -93,7 +93,10 @@ async def cmd_start(
     fresh_user = await services.users.get_user(db_user.id) or db_user
     await message.answer(
         _home_text(fresh_user),
-        reply_markup=main_menu_keyboard(is_admin=is_admin),
+        reply_markup=main_menu_keyboard(
+            is_admin=is_admin,
+            enable_free_trial=services.settings.enable_free_trial,
+        ),
     )
 
 
@@ -109,7 +112,10 @@ async def cmd_cancel(
     fresh_user = await services.users.get_user(db_user.id) or db_user
     await message.answer(
         "❌ عملیات لغو شد.\n\n" + _home_text(fresh_user),
-        reply_markup=main_menu_keyboard(is_admin=is_admin),
+        reply_markup=main_menu_keyboard(
+            is_admin=is_admin,
+            enable_free_trial=services.settings.enable_free_trial,
+        ),
     )
 
 
@@ -291,7 +297,10 @@ async def cb_home(
     await _edit_or_send(
         callback,
         prefix + _home_text(fresh_user),
-        reply_markup=main_menu_keyboard(is_admin=is_admin),
+        reply_markup=main_menu_keyboard(
+            is_admin=is_admin,
+            enable_free_trial=services.settings.enable_free_trial,
+        ),
     )
 
 

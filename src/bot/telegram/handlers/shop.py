@@ -399,7 +399,7 @@ async def cb_purchase_product(
             f"• یادداشت مشتری: {note_str}"
         )
         kb = admin_order_action_keyboard(order)
-        for admin_id in services.settings.admin_ids:
+        for admin_id in services.settings.all_admin_ids():
             try:
                 await bot.send_message(chat_id=admin_id, text=admin_text, reply_markup=kb)
             except Exception as exc:

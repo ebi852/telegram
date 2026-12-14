@@ -32,7 +32,32 @@ from bot.telegram.callbacks import (
 )
 
 
-def main_menu_keyboard(*, is_admin: bool = False) -> InlineKeyboardMarkup:
+def main_menu_keyboard(
+    *,
+    is_admin: bool = False,
+    enable_free_trial: bool = False,
+) -> InlineKeyboardMarkup:
+    game_row = [
+        InlineKeyboardButton(
+            text="🎮 مینی‌گیم روزانه",
+            callback_data=GameCB(action="menu").pack(),
+        )
+    ]
+    if enable_free_trial:
+        game_row.append(
+            InlineKeyboardButton(
+                text="🎁 اکانت تست رایگان",
+                callback_data=CommunityCB(action="trial_menu").pack(),
+            )
+        )
+    else:
+        game_row.append(
+            InlineKeyboardButton(
+                text="🤝 دعوت دوستان (پورسانت)",
+                callback_data=CommunityCB(action="referral").pack(),
+            )
+        )
+
     rows = [
         [
             InlineKeyboardButton(
@@ -54,52 +79,49 @@ def main_menu_keyboard(*, is_admin: bool = False) -> InlineKeyboardMarkup:
                 callback_data=NavCB(action="wallet").pack(),
             ),
         ],
-        [
-            InlineKeyboardButton(
-                text="🎮 مینی‌گیم روزانه",
-                callback_data=GameCB(action="menu").pack(),
-            ),
-            InlineKeyboardButton(
-                text="🎁 اکانت تست رایگان",
-                callback_data=CommunityCB(action="trial_menu").pack(),
-            ),
-        ],
+        game_row,
         [
             InlineKeyboardButton(
                 text="📦 سفارش‌های من",
                 callback_data=NavCB(action="orders").pack(),
             ),
             InlineKeyboardButton(
-                text="🤝 دعوت دوستان (پورسانت)",
-                callback_data=CommunityCB(action="referral").pack(),
-            ),
-        ],
-        [
-            InlineKeyboardButton(
                 text="👤 پروفایل (نیک‌نیم/جنسیت)",
                 callback_data=NavCB(action="profile").pack(),
             ),
+        ],
+        [
             InlineKeyboardButton(
                 text="🎫 تیکت پشتیبانی",
                 callback_data=TicketCB(action="menu").pack(),
             ),
-        ],
-        [
             InlineKeyboardButton(
                 text="🎟️ کدهای تخفیف من",
                 callback_data=NavCB(action="coupons").pack(),
             ),
+        ],
+        [
             InlineKeyboardButton(
                 text="📞 راهنما",
                 callback_data=NavCB(action="support").pack(),
             ),
         ],
     ]
+    if enable_free_trial:
+        rows.insert(
+            4,
+            [
+                InlineKeyboardButton(
+                    text="🤝 دعوت دوستان (پورسانت)",
+                    callback_data=CommunityCB(action="referral").pack(),
+                )
+            ],
+        )
     if is_admin:
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="🔐 پنل مدیریت (ادمین)",
+                    text="🔐 پنل مدیریت (سوپریوزر)",
                     callback_data=AdminCB(action="menu").pack(),
                 )
             ]
@@ -545,6 +567,32 @@ def admin_csv_menu_keyboard() -> InlineKeyboardMarkup:
                     callback_data=AdminCB(action="csv_users").pack(),
                 )
             ],
+            [
+                InlineKeyboardButton(
+                    text="📥 CSV تمام واریزی‌ها و رسیدها",
+                    callback_data=AdminCB(action="csv_deposits").pack(),
+                ),
+                InlineKeyboardButton(
+                    text="📥 CSV دفتر کل تراکنش‌ها",
+                    callback_data=AdminCB(action="csv_ledger").pack(),
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📦 دانلود بکاپ کامل دیتابیس (SQLite .db)",
+                    callback_data=AdminCB(action="db_backup").pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🔍 جستجوی پرونده کامل کاربر",
+                    callback_data=AdminCB(action="inspect_user").pack(),
+                ),
+                InlineKeyboardButton(
+                    text="👑 وضعیت سوپریوزرها",
+                    callback_data=AdminCB(action="superusers").pack(),
+                ),
+            ],
             [InlineKeyboardButton(text="🔙 پنل مدیریت", callback_data=AdminCB(action="menu").pack())],
         ]
     )
@@ -629,7 +677,7 @@ def admin_menu_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
-                    text="📊 گزارش‌های CSV (اکسل)",
+                    text="🗄️ کل دیتا، CSV و بکاپ",
                     callback_data=AdminCB(action="csv_menu").pack(),
                 ),
                 InlineKeyboardButton(

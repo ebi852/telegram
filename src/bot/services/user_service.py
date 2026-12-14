@@ -13,13 +13,15 @@ from bot.core.exceptions import (
     NotFoundError,
     ValidationError,
 )
-from bot.core.validators import validate_nickname, validate_text
+from bot.core.validators import normalize_digits, validate_nickname, validate_text
 from bot.db.engine import DatabaseManager
 from bot.db.models import (
+    CartItem,
     DepositRequest,
     DepositStatus,
     Order,
     OrderStatus,
+    Product,
     User,
     UserGender,
     WalletTransaction,
@@ -49,6 +51,16 @@ class SystemStats:
     pending_orders_count: int
     completed_orders_count: int
     total_sales_revenue: int
+
+
+@dataclass(slots=True)
+class UserDossier:
+    user: User
+    wallet: WalletSummary
+    referrals_count: int
+    recent_orders: list[Order]
+    active_cart_lines: list[tuple[str, int]]
+    approved_deposits_count: int
 
 
 class UserService:
@@ -309,3 +321,62 @@ class UserService:
                 completed_orders_count=int(completed_orders),
                 total_sales_revenue=int(total_revenue),
             )
+
+    async def get_user_dossier(self, *, admin_id: int, query: str) -> UserDossier:
+        """Full superuser lookup of any user's profile, balance, orders, cart, and referrals by ID or @username."""
+        if not self.settings.is_admin(admin_id):
+            raise AuthorizationError()
+        cleaned = normalize_digits(query).strip()
+        if not cleaned:
+            raise ValidationError("❌ آیدی عددی یا @یوزرنیم کاربر را وارد کنید.")
+
+        async with self.db.session() as session:
+            user: User | None = None
+            if cleaned.isascii() and cleaned.isdigit():
+                user = await session.get(User, int(cleaned))
+            else:
+                uname = cleaned.lstrip("@").strip().lower()
+                user = await session.scalar(
+                    select(User).where(func.lower(User.username) == uname).limit(1)
+                )
+            if user is None:
+                raise NotFoundError("❌ کاربری با این آیدی یا یوزرنیم یافت نشد.")
+
+            uid = user.id
+            referrals_count = (
+                await session.scalar(select(func.count(User.id)).where(User.referred_by == uid)) or 0
+            )
+            approved_deposits = (
+                await session.scalar(
+                    select(func.count(DepositRequest.id)).where(
+                        DepositRequest.user_id == uid,
+                        DepositRequest.status == DepositStatus.APPROVED.value,
+                    )
+                )
+                or 0
+            )
+            recent_orders = list(
+                (
+                    await session.scalars(
+                        select(Order).where(Order.user_id == uid).order_by(desc(Order.id)).limit(8)
+                    )
+                ).all()
+            )
+            cart_rows = (
+                await session.execute(
+                    select(Product.title, CartItem.quantity)
+                    .join(Product, CartItem.product_id == Product.id)
+                    .where(CartItem.user_id == uid)
+                )
+            ).all()
+            cart_lines = [(str(title), int(qty)) for title, qty in cart_rows]
+
+        wallet = await self.get_wallet_summary(uid, tx_limit=6)
+        return UserDossier(
+            user=user,
+            wallet=wallet,
+            referrals_count=int(referrals_count),
+            recent_orders=recent_orders,
+            active_cart_lines=cart_lines,
+            approved_deposits_count=int(approved_deposits),
+        )
