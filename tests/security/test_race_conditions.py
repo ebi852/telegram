@@ -20,6 +20,7 @@ from bot.db.models import (
     DepositRequest,
     Order,
     ProductCategory,
+    UserGender,
     WalletTransaction,
 )
 from bot.services.container import ServiceContainer
@@ -227,6 +228,7 @@ async def test_race_condition_single_use_coupon_and_duplicate_deposit(
     buyers = [3000 + i for i in range(8)]
     for bid in buyers:
         await services.users.upsert_user(user_id=bid, username=f"c{bid}", full_name=f"C {bid}")
+        await services.users.update_profile(user_id=bid, gender=UserGender.MALE, nickname=f"Buyer{bid}")
         await services.wallet.admin_adjust_balance(
             admin_id=admin, target_user_id=bid, delta=100_000, reason="fund"
         )

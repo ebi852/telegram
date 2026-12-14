@@ -26,6 +26,11 @@ def utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+class UserGender(StrEnum):
+    MALE = "MALE"
+    FEMALE = "FEMALE"
+
+
 class ProductCategory(StrEnum):
     VPN = "VPN"
     GEMINI = "GEMINI"
@@ -88,6 +93,8 @@ class User(Base):
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     username: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     full_name: Mapped[str] = mapped_column(String(255), nullable=False, default="کاربر")
+    nickname: Mapped[str | None] = mapped_column(String(48), nullable=True)
+    gender: Mapped[str | None] = mapped_column(String(16), nullable=True)
     balance: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     is_banned: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     ban_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)

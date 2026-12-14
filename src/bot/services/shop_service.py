@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, select, update
 
 from bot.config import Settings
 from bot.core.crypto import PayloadCipher
@@ -35,6 +36,8 @@ from bot.db.models import (
 from bot.services.audit_service import record_audit
 from bot.services.coupon_service import validate_and_price_coupon_in_tx
 from bot.services.wallet_service import apply_balance_delta
+
+_UNSET: Any = object()
 
 
 @dataclass(slots=True)
@@ -156,6 +159,144 @@ class ShopService:
                 },
             )
             return product
+
+    async def get_product(self, product_id: int) -> ProductWithStock:
+        """Fetch a single product along with its available encrypted stock count."""
+        if product_id <= 0:
+            raise NotFoundError("❌ محصول یافت نشد.")
+        async with self.db.session() as session:
+            product = await session.get(Product, product_id)
+            if product is None:
+                raise NotFoundError("❌ محصول یافت نشد.")
+            stock = (
+                await session.scalar(
+                    select(func.count(InventoryItem.id)).where(
+                        InventoryItem.product_id == product_id,
+                        InventoryItem.status == InventoryStatus.AVAILABLE.value,
+                    )
+                )
+                or 0
+            )
+            return ProductWithStock(product=product, available_stock=int(stock))
+
+    async def update_product(
+        self,
+        *,
+        admin_id: int,
+        product_id: int,
+        title: str | Any = _UNSET,
+        description: str | Any = _UNSET,
+        price_toman: int | Any = _UNSET,
+        duration_days: int | None | Any = _UNSET,
+        traffic_gb: int | None | Any = _UNSET,
+        delivery_mode: DeliveryMode | Any = _UNSET,
+        is_active: bool | Any = _UNSET,
+    ) -> Product:
+        """Update any combination of fields on an existing VPN or Gemini product (admin-only)."""
+        if not self.settings.is_admin(admin_id):
+            raise AuthorizationError()
+        if product_id <= 0:
+            raise NotFoundError("❌ محصول یافت نشد.")
+
+        changed: dict[str, Any] = {}
+        clean_title = _UNSET
+        if title is not _UNSET:
+            clean_title = validate_text(
+                title, min_len=2, max_len=150, allow_newlines=False, field_name="عنوان محصول"
+            )
+            changed["title"] = clean_title
+        clean_desc = _UNSET
+        if description is not _UNSET:
+            clean_desc = validate_text(
+                description, min_len=1, max_len=1000, allow_newlines=True, field_name="توضیحات محصول"
+            )
+            changed["description_len"] = len(clean_desc)
+        if price_toman is not _UNSET:
+            if not isinstance(price_toman, int) or price_toman < 1_000 or price_toman > 500_000_000:
+                raise ValidationError("❌ قیمت محصول باید بین ۱٬۰۰۰ تا ۵۰۰٬۰۰۰٬۰۰۰ تومان باشد.")
+            changed["price_toman"] = price_toman
+        if duration_days is not _UNSET:
+            if duration_days is not None and (not isinstance(duration_days, int) or duration_days < 1 or duration_days > 3650):
+                raise ValidationError("❌ مدت اعتبار باید بین ۱ تا ۳۶۵۰ روز (یا ۰ برای نامحدود) باشد.")
+            changed["duration_days"] = duration_days
+        if traffic_gb is not _UNSET:
+            if traffic_gb is not None and (not isinstance(traffic_gb, int) or traffic_gb < 1 or traffic_gb > 100_000):
+                raise ValidationError("❌ حجم ترافیک باید بین ۱ تا ۱۰۰٬۰۰۰ گیگابایت (یا ۰ برای نامحدود) باشد.")
+            changed["traffic_gb"] = traffic_gb
+        if delivery_mode is not _UNSET:
+            if not isinstance(delivery_mode, DeliveryMode):
+                raise ValidationError("❌ نوع تحویل نامعتبر است.")
+            changed["delivery_mode"] = delivery_mode.value
+        if is_active is not _UNSET:
+            changed["is_active"] = bool(is_active)
+
+        if not changed:
+            raise ValidationError("❌ هیچ تغییری برای اعمال ارسال نشده است.")
+
+        async with self.db.write_transaction() as session:
+            product = await session.get(Product, product_id)
+            if product is None:
+                raise NotFoundError("❌ محصول یافت نشد.")
+            if clean_title is not _UNSET:
+                product.title = clean_title
+            if clean_desc is not _UNSET:
+                product.description = clean_desc
+            if price_toman is not _UNSET:
+                product.price_toman = price_toman
+            if duration_days is not _UNSET:
+                product.duration_days = duration_days
+            if traffic_gb is not _UNSET:
+                product.traffic_gb = traffic_gb
+            if delivery_mode is not _UNSET:
+                product.delivery_mode = delivery_mode.value
+            if is_active is not _UNSET:
+                product.is_active = bool(is_active)
+            product.updated_at = utcnow()
+
+            await record_audit(
+                session,
+                actor_id=admin_id,
+                action="PRODUCT_UPDATED",
+                target_type="product",
+                target_id=product.id,
+                details=changed,
+            )
+            return product
+
+    async def disable_available_stock(
+        self,
+        *,
+        admin_id: int,
+        product_id: int,
+    ) -> int:
+        """Disable all currently unsold stock items for a product so admin can replace VPN/Gemini configs."""
+        if not self.settings.is_admin(admin_id):
+            raise AuthorizationError()
+        if product_id <= 0:
+            raise NotFoundError("❌ محصول یافت نشد.")
+
+        async with self.db.write_transaction() as session:
+            product = await session.get(Product, product_id)
+            if product is None:
+                raise NotFoundError("❌ محصول یافت نشد.")
+            res = await session.execute(
+                update(InventoryItem)
+                .where(
+                    InventoryItem.product_id == product_id,
+                    InventoryItem.status == InventoryStatus.AVAILABLE.value,
+                )
+                .values(status=InventoryStatus.DISABLED.value)
+            )
+            disabled_count = int(res.rowcount or 0)
+            await record_audit(
+                session,
+                actor_id=admin_id,
+                action="INVENTORY_CLEARED",
+                target_type="product",
+                target_id=product.id,
+                details={"disabled_count": disabled_count},
+            )
+            return disabled_count
 
     async def update_product_price(
         self,

@@ -28,6 +28,7 @@ from bot.db.models import (
     Order,
     OrderStatus,
     ProductCategory,
+    UserGender,
     WalletTransaction,
 )
 from bot.services.channel_service import ChannelService
@@ -354,8 +355,13 @@ async def test_financial_accounting_ledger_chain_invariant_under_mixed_workload(
     """Property-style mixed financial workload verifying unbroken ledger math & zero drift."""
     admin = seeded_users["admin"]
     users = [6001, 6002, 6003, 6004, 6005]
-    for u in users:
+    for idx, u in enumerate(users):
         await services.users.upsert_user(user_id=u, username=f"u{u}", full_name=f"User {u}")
+        await services.users.update_profile(
+            user_id=u,
+            gender=UserGender.MALE if idx % 2 == 0 else UserGender.FEMALE,
+            nickname=f"Nick{u}",
+        )
 
     vpn = await services.shop.create_product(
         admin_id=admin,

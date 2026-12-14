@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import event
+from sqlalchemy import event, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -96,14 +96,28 @@ class DatabaseManager:
                 conn.exec_driver_sql("BEGIN")
 
     async def init_db(self) -> None:
-        """Create all tables if they do not exist and harden POSIX DB file permissions."""
+        """Create all tables, apply safe schema migrations, and harden POSIX DB permissions."""
         async with self.engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            await self._ensure_schema_migrations(conn)
         if self._sqlite_db_path and self._sqlite_db_path.exists() and os.name == "posix":
             try:
                 os.chmod(self._sqlite_db_path, 0o600)
             except OSError:
                 pass
+
+    async def _ensure_schema_migrations(self, conn: Any) -> None:
+        """Idempotently add newly introduced columns to existing databases without data loss."""
+        if self.is_sqlite:
+            rows = (await conn.execute(text("PRAGMA table_info(users)"))).all()
+            existing_cols = {str(r[1]).lower() for r in rows}
+            if "nickname" not in existing_cols:
+                await conn.execute(text("ALTER TABLE users ADD COLUMN nickname VARCHAR(48)"))
+            if "gender" not in existing_cols:
+                await conn.execute(text("ALTER TABLE users ADD COLUMN gender VARCHAR(16)"))
+        else:
+            await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS nickname VARCHAR(48)"))
+            await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS gender VARCHAR(16)"))
 
     async def dispose(self) -> None:
         """Cleanly close database connection pool."""

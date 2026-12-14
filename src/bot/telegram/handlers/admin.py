@@ -16,15 +16,20 @@ from bot.core.validators import (
     parse_non_negative_int,
     parse_positive_int,
     parse_signed_int,
+    validate_text,
 )
 from bot.db.models import DeliveryMode, DepositStatus, OrderStatus, ProductCategory, User
 from bot.services.container import ServiceContainer
+from bot.services.shop_service import ProductWithStock
 from bot.telegram.callbacks import AdminCB
 from bot.telegram.keyboards import (
+    admin_category_products_keyboard,
     admin_channels_keyboard,
+    admin_delivery_mode_keyboard,
     admin_deposit_review_keyboard,
     admin_menu_keyboard,
     admin_order_action_keyboard,
+    admin_product_manage_keyboard,
     admin_stock_products_keyboard,
     cancel_flow_keyboard,
 )
@@ -32,6 +37,41 @@ from bot.telegram.states import AdminStates
 
 logger = logging.getLogger(__name__)
 router = Router(name="admin")
+
+
+async def _safe_edit_or_send(callback: CallbackQuery, text: str, reply_markup=None) -> None:
+    if callback.message:
+        try:
+            await callback.message.edit_text(text, reply_markup=reply_markup)
+            return
+        except Exception:
+            await callback.message.answer(text, reply_markup=reply_markup)
+
+
+def _render_product_card(item: ProductWithStock) -> str:
+    p = item.product
+    icon = "🛡️" if p.category == ProductCategory.VPN.value else "✨"
+    status_label = "🟢 فعال (قابل خرید)" if p.is_active else "🔴 غیرفعال (مخفی)"
+    mode_labels = {
+        DeliveryMode.AUTO_STOCK.value: "⚡ خودکار از انبار",
+        DeliveryMode.MANUAL.value: "👨‍💻 تحویل دستی ادمین",
+        DeliveryMode.AUTO_OR_MANUAL.value: "🔄 ترکیبی (خودکار سپس دستی)",
+    }
+    days_str = f"{p.duration_days} روز" if p.duration_days else "نامحدود / بدون محدودیت"
+    lines = [
+        f"{icon} <b>مدیریت محصول #{p.id}</b> ({escape_html(p.category)})\n",
+        f"• وضعیت: {status_label}",
+        f"• عنوان: <b>{escape_html(p.title)}</b>",
+        f"• قیمت: <b>{format_toman(int(p.price_toman))}</b>",
+        f"• روش تحویل: {mode_labels.get(p.delivery_mode, escape_html(p.delivery_mode))}",
+        f"• مدت اعتبار: {days_str}",
+    ]
+    if p.category == ProductCategory.VPN.value:
+        gb_str = f"{p.traffic_gb} گیگابایت" if p.traffic_gb else "نامحدود"
+        lines.append(f"• حجم ترافیک: {gb_str}")
+    lines.append(f"• موجودی آماده انبار (رمزنگاری‌شده): <b>{item.available_stock} عدد</b>")
+    lines.append(f"\n📄 توضیحات:\n<i>{escape_html(p.description)}</i>")
+    return "\n".join(lines)
 
 
 async def _ensure_admin_cb(callback: CallbackQuery, services: ServiceContainer, is_admin: bool) -> bool:
@@ -121,8 +161,7 @@ async def cb_admin_stats(
         f"• کل فروش تکمیل‌شده: <b>{format_toman(stats.total_sales_revenue)}</b>"
     )
     await callback.answer()
-    if callback.message:
-        await callback.message.edit_text(text, reply_markup=admin_menu_keyboard())
+    await _safe_edit_or_send(callback, text, reply_markup=admin_menu_keyboard())
 
 
 @router.callback_query(AdminCB.filter(F.action == "audit"))
@@ -144,8 +183,7 @@ async def cb_admin_audit(
     if len(lines) == 1:
         lines.append("موردی ثبت نشده است.")
     await callback.answer()
-    if callback.message:
-        await callback.message.edit_text("\n".join(lines), reply_markup=admin_menu_keyboard())
+    await _safe_edit_or_send(callback, "\n".join(lines), reply_markup=admin_menu_keyboard())
 
 
 # -------------------- Pending Deposits Review --------------------
@@ -163,11 +201,11 @@ async def cb_pending_deposits(
     deposits = await services.wallet.list_pending_deposits(admin_id=db_user.id, limit=10)
     await callback.answer()
     if not deposits:
-        if callback.message:
-            await callback.message.edit_text(
-                "✅ هیچ واریزی در انتظار تایید وجود ندارد.",
-                reply_markup=admin_menu_keyboard(),
-            )
+        await _safe_edit_or_send(
+            callback,
+            "✅ هیچ واریزی در انتظار تایید وجود ندارد.",
+            reply_markup=admin_menu_keyboard(),
+        )
         return
 
     if callback.message:
@@ -320,11 +358,11 @@ async def cb_pending_orders(
     orders = await services.shop.list_pending_orders(admin_id=db_user.id, limit=15)
     await callback.answer()
     if not orders:
-        if callback.message:
-            await callback.message.edit_text(
-                "✅ هیچ سفارشی در صف تحویل دستی نیست.",
-                reply_markup=admin_menu_keyboard(),
-            )
+        await _safe_edit_or_send(
+            callback,
+            "✅ هیچ سفارشی در صف تحویل دستی نیست.",
+            reply_markup=admin_menu_keyboard(),
+        )
         return
 
     if callback.message:
@@ -493,6 +531,483 @@ async def msg_refund_order_reason(
 # -------------------- Encrypted Inventory & Product Management --------------------
 
 
+@router.callback_query(AdminCB.filter(F.action.in_({"manage_vpn", "manage_gemini"})))
+async def cb_manage_category_products(
+    callback: CallbackQuery,
+    callback_data: AdminCB,
+    state: FSMContext,
+    services: ServiceContainer,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_cb(callback, services, is_admin):
+        return
+    await state.clear()
+    category = ProductCategory.VPN if callback_data.action == "manage_vpn" else ProductCategory.GEMINI
+    items = await services.shop.list_products(category=category, active_only=False)
+    await callback.answer()
+    header = (
+        "🛡️ <b>مدیریت و بروزرسانی سرویس‌های VPN</b>\n\n"
+        "برای ویرایش قیمت، حجم، مدت، عنوان، روش تحویل یا افزودن/تعویض کانفیگ‌های انبار روی هر سرویس بزنید، یا سرویس جدید بسازید:"
+        if category == ProductCategory.VPN
+        else (
+            "✨ <b>مدیریت و افزودن آیتم‌های Gemini</b>\n\n"
+            "برای اضافه کردن آیتم جدید Gemini یا ویرایش و شارژ انبار آیتم‌های فعلی از گزینه‌های زیر استفاده کنید:"
+        )
+    )
+    await _safe_edit_or_send(
+        callback,
+        header,
+        reply_markup=admin_category_products_keyboard(items, category=category),
+    )
+
+
+@router.callback_query(AdminCB.filter(F.action == "manage_prod"))
+async def cb_manage_single_product(
+    callback: CallbackQuery,
+    callback_data: AdminCB,
+    state: FSMContext,
+    services: ServiceContainer,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_cb(callback, services, is_admin):
+        return
+    await state.clear()
+    try:
+        item = await services.shop.get_product(callback_data.target_id)
+    except BotError as exc:
+        await callback.answer(exc.user_message[:200], show_alert=True)
+        return
+    await callback.answer()
+    await _safe_edit_or_send(
+        callback,
+        _render_product_card(item),
+        reply_markup=admin_product_manage_keyboard(item),
+    )
+
+
+@router.callback_query(AdminCB.filter(F.action == "toggle_product"))
+async def cb_toggle_product(
+    callback: CallbackQuery,
+    callback_data: AdminCB,
+    services: ServiceContainer,
+    db_user: User,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_cb(callback, services, is_admin):
+        return
+    try:
+        await services.shop.toggle_product_active(
+            admin_id=db_user.id,
+            product_id=callback_data.target_id,
+            is_active=callback_data.extra == "1",
+        )
+        item = await services.shop.get_product(callback_data.target_id)
+    except BotError as exc:
+        await callback.answer(exc.user_message[:200], show_alert=True)
+        return
+    await callback.answer("✅ وضعیت محصول بروزرسانی شد.")
+    await _safe_edit_or_send(
+        callback,
+        _render_product_card(item),
+        reply_markup=admin_product_manage_keyboard(item),
+    )
+
+
+@router.callback_query(AdminCB.filter(F.action == "clear_stock"))
+async def cb_clear_stock(
+    callback: CallbackQuery,
+    callback_data: AdminCB,
+    services: ServiceContainer,
+    db_user: User,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_cb(callback, services, is_admin):
+        return
+    try:
+        disabled = await services.shop.disable_available_stock(
+            admin_id=db_user.id,
+            product_id=callback_data.target_id,
+        )
+        item = await services.shop.get_product(callback_data.target_id)
+    except BotError as exc:
+        await callback.answer(exc.user_message[:200], show_alert=True)
+        return
+    await callback.answer(f"🗑️ {disabled} مورد موجودی فروش‌نرفته پاکسازی (غیرفعال) شد.", show_alert=True)
+    await _safe_edit_or_send(
+        callback,
+        _render_product_card(item),
+        reply_markup=admin_product_manage_keyboard(item),
+    )
+
+
+@router.callback_query(AdminCB.filter(F.action == "edit_mode"))
+async def cb_edit_product_mode(
+    callback: CallbackQuery,
+    callback_data: AdminCB,
+    services: ServiceContainer,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_cb(callback, services, is_admin):
+        return
+    await callback.answer()
+    await _safe_edit_or_send(
+        callback,
+        "🚚 روش تحویل جدید برای این محصول را انتخاب کنید:",
+        reply_markup=admin_delivery_mode_keyboard(action="set_mode", target_id=callback_data.target_id),
+    )
+
+
+@router.callback_query(AdminCB.filter(F.action == "set_mode"))
+async def cb_set_product_mode(
+    callback: CallbackQuery,
+    callback_data: AdminCB,
+    services: ServiceContainer,
+    db_user: User,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_cb(callback, services, is_admin):
+        return
+    try:
+        mode = DeliveryMode(callback_data.extra)
+        await services.shop.update_product(
+            admin_id=db_user.id,
+            product_id=callback_data.target_id,
+            delivery_mode=mode,
+        )
+        item = await services.shop.get_product(callback_data.target_id)
+    except (ValueError, BotError) as exc:
+        msg = exc.user_message if isinstance(exc, BotError) else "❌ روش تحویل نامعتبر است."
+        await callback.answer(msg[:200], show_alert=True)
+        return
+    await callback.answer("✅ روش تحویل بروزرسانی شد.")
+    await _safe_edit_or_send(
+        callback,
+        _render_product_card(item),
+        reply_markup=admin_product_manage_keyboard(item),
+    )
+
+
+@router.callback_query(AdminCB.filter(F.action == "edit_prod"))
+async def cb_edit_product_field_start(
+    callback: CallbackQuery,
+    callback_data: AdminCB,
+    state: FSMContext,
+    services: ServiceContainer,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_cb(callback, services, is_admin):
+        return
+    prompts = {
+        "title": "✏️ عنوان جدید محصول را ارسال کنید (۲ تا ۱۵۰ کاراکتر):",
+        "price": "💰 قیمت جدید محصول را به <b>تومان</b> وارد کنید (مثلاً 180000):",
+        "desc": "📄 توضیحات جدید محصول را ارسال کنید:",
+        "days": "⏱️ مدت اعتبار جدید را به <b>روز</b> وارد کنید (یا <code>0</code> برای نامحدود):",
+        "gb": "📶 حجم ترافیک جدید را به <b>گیگابایت</b> وارد کنید (یا <code>0</code> برای نامحدود):",
+    }
+    field = callback_data.extra
+    if field not in prompts:
+        await callback.answer("❌ فیلد ویرایش نامعتبر است.", show_alert=True)
+        return
+    await state.clear()
+    await state.update_data(edit_product_id=callback_data.target_id, edit_field=field)
+    await state.set_state(AdminStates.waiting_edit_product_value)
+    await callback.answer()
+    if callback.message:
+        await callback.message.answer(prompts[field], reply_markup=cancel_flow_keyboard())
+
+
+@router.message(AdminStates.waiting_edit_product_value)
+async def msg_edit_product_value(
+    message: Message,
+    state: FSMContext,
+    services: ServiceContainer,
+    db_user: User,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_msg(message, services, is_admin):
+        return
+    data = await state.get_data()
+    product_id = int(data.get("edit_product_id", 0))
+    field = str(data.get("edit_field", ""))
+    raw = (message.text or "").strip()
+
+    try:
+        if field == "title":
+            await services.shop.update_product(admin_id=db_user.id, product_id=product_id, title=raw)
+        elif field == "desc":
+            await services.shop.update_product(admin_id=db_user.id, product_id=product_id, description=raw)
+        elif field == "price":
+            price = parse_positive_int(raw, min_value=1_000, max_value=500_000_000, field_name="قیمت")
+            await services.shop.update_product(admin_id=db_user.id, product_id=product_id, price_toman=price)
+        elif field == "days":
+            days = parse_non_negative_int(raw, max_value=3650, field_name="مدت اعتبار (روز)")
+            await services.shop.update_product(
+                admin_id=db_user.id,
+                product_id=product_id,
+                duration_days=days if days > 0 else None,
+            )
+        elif field == "gb":
+            gb = parse_non_negative_int(raw, max_value=100_000, field_name="حجم (گیگابایت)")
+            await services.shop.update_product(
+                admin_id=db_user.id,
+                product_id=product_id,
+                traffic_gb=gb if gb > 0 else None,
+            )
+        else:
+            await state.clear()
+            await message.answer("❌ نشست ویرایش نامعتبر شد.", reply_markup=admin_menu_keyboard())
+            return
+        item = await services.shop.get_product(product_id)
+    except BotError as exc:
+        await message.answer(exc.user_message, reply_markup=cancel_flow_keyboard())
+        return
+
+    await state.clear()
+    await message.answer(
+        "✅ محصول با موفقیت بروزرسانی شد!\n\n" + _render_product_card(item),
+        reply_markup=admin_product_manage_keyboard(item),
+    )
+
+
+# -------------------- Step-by-Step Wizard for New VPN / Gemini Product --------------------
+
+
+@router.callback_query(AdminCB.filter(F.action == "wizard_start"))
+async def cb_wizard_start(
+    callback: CallbackQuery,
+    callback_data: AdminCB,
+    state: FSMContext,
+    services: ServiceContainer,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_cb(callback, services, is_admin):
+        return
+    try:
+        category = ProductCategory(callback_data.extra)
+    except ValueError:
+        await callback.answer("❌ دسته‌بندی نامعتبر است.", show_alert=True)
+        return
+
+    await state.clear()
+    await state.update_data(wizard_category=category.value)
+    await state.set_state(AdminStates.wizard_title)
+    await callback.answer()
+    label = "سرویس VPN" if category == ProductCategory.VPN else "آیتم Gemini"
+    example = (
+        "مثلاً: VPN یک‌ماهه — ۵۰ گیگابایت آلمان"
+        if category == ProductCategory.VPN
+        else "مثلاً: اشتراک Gemini Advanced یک‌ماهه اختصاصی"
+    )
+    if callback.message:
+        await callback.message.answer(
+            f"➕ <b>ساخت {label} جدید (مرحله ۱ از ۵)</b>\n\n"
+            f"عنوان محصول را وارد کنید ({example}):",
+            reply_markup=cancel_flow_keyboard(),
+        )
+
+
+@router.message(AdminStates.wizard_title)
+async def msg_wizard_title(
+    message: Message,
+    state: FSMContext,
+    services: ServiceContainer,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_msg(message, services, is_admin):
+        return
+    try:
+        title = validate_text(
+            message.text or "", min_len=2, max_len=150, allow_newlines=False, field_name="عنوان محصول"
+        )
+    except BotError as exc:
+        await message.answer(exc.user_message, reply_markup=cancel_flow_keyboard())
+        return
+    await state.update_data(wizard_title=title)
+    await state.set_state(AdminStates.wizard_description)
+    await message.answer(
+        "📄 <b>مرحله ۲ از ۵:</b> توضیحات محصول را وارد کنید:",
+        reply_markup=cancel_flow_keyboard(),
+    )
+
+
+@router.message(AdminStates.wizard_description)
+async def msg_wizard_description(
+    message: Message,
+    state: FSMContext,
+    services: ServiceContainer,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_msg(message, services, is_admin):
+        return
+    try:
+        desc = validate_text(
+            message.text or "", min_len=1, max_len=1000, allow_newlines=True, field_name="توضیحات محصول"
+        )
+    except BotError as exc:
+        await message.answer(exc.user_message, reply_markup=cancel_flow_keyboard())
+        return
+    await state.update_data(wizard_description=desc)
+    await state.set_state(AdminStates.wizard_price)
+    await message.answer(
+        "💰 <b>مرحله ۳ از ۵:</b> قیمت محصول را به <b>تومان</b> وارد کنید (مثلاً 250000):",
+        reply_markup=cancel_flow_keyboard(),
+    )
+
+
+@router.message(AdminStates.wizard_price)
+async def msg_wizard_price(
+    message: Message,
+    state: FSMContext,
+    services: ServiceContainer,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_msg(message, services, is_admin):
+        return
+    try:
+        price = parse_positive_int(
+            message.text or "", min_value=1_000, max_value=500_000_000, field_name="قیمت محصول"
+        )
+    except BotError as exc:
+        await message.answer(exc.user_message, reply_markup=cancel_flow_keyboard())
+        return
+    await state.update_data(wizard_price=price)
+    await state.set_state(None)
+    await message.answer(
+        "🚚 <b>مرحله ۴ از ۵:</b> روش تحویل این محصول را انتخاب کنید:",
+        reply_markup=admin_delivery_mode_keyboard(action="wizard_mode"),
+    )
+
+
+@router.callback_query(AdminCB.filter(F.action == "wizard_mode"))
+async def cb_wizard_mode(
+    callback: CallbackQuery,
+    callback_data: AdminCB,
+    state: FSMContext,
+    services: ServiceContainer,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_cb(callback, services, is_admin):
+        return
+    data = await state.get_data()
+    if "wizard_category" not in data or "wizard_price" not in data:
+        await state.clear()
+        await callback.answer("⚠️ نشست ساخت محصول منقضی شد. دوباره شروع کنید.", show_alert=True)
+        return
+    try:
+        mode = DeliveryMode(callback_data.extra)
+    except ValueError:
+        await callback.answer("❌ روش تحویل نامعتبر است.", show_alert=True)
+        return
+    await state.update_data(wizard_delivery_mode=mode.value)
+    await state.set_state(AdminStates.wizard_days)
+    await callback.answer()
+    await _safe_edit_or_send(
+        callback,
+        "⏱️ <b>مرحله ۵ از ۵:</b> مدت اعتبار محصول را به <b>روز</b> وارد کنید (مثلاً <code>30</code> یا <code>0</code> برای نامحدود):",
+        reply_markup=cancel_flow_keyboard(),
+    )
+
+
+@router.message(AdminStates.wizard_days)
+async def msg_wizard_days(
+    message: Message,
+    state: FSMContext,
+    services: ServiceContainer,
+    db_user: User,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_msg(message, services, is_admin):
+        return
+    try:
+        days = parse_non_negative_int(message.text or "", max_value=3650, field_name="مدت اعتبار (روز)")
+    except BotError as exc:
+        await message.answer(exc.user_message, reply_markup=cancel_flow_keyboard())
+        return
+
+    data = await state.get_data()
+    category_val = str(data.get("wizard_category", ""))
+    if category_val == ProductCategory.VPN.value:
+        await state.update_data(wizard_days=days)
+        await state.set_state(AdminStates.wizard_traffic)
+        await message.answer(
+            "📶 <b>مرحله پایانی VPN:</b> حجم ترافیک را به <b>گیگابایت</b> وارد کنید (مثلاً <code>50</code> یا <code>0</code> برای نامحدود):",
+            reply_markup=cancel_flow_keyboard(),
+        )
+        return
+
+    # GEMINI product: finalize immediately
+    try:
+        product = await services.shop.create_product(
+            admin_id=db_user.id,
+            category=ProductCategory(category_val),
+            title=str(data["wizard_title"]),
+            description=str(data["wizard_description"]),
+            price_toman=int(data["wizard_price"]),
+            delivery_mode=DeliveryMode(str(data["wizard_delivery_mode"])),
+            duration_days=days if days > 0 else None,
+            traffic_gb=None,
+        )
+        item = await services.shop.get_product(product.id)
+    except (KeyError, ValueError, BotError) as exc:
+        msg = exc.user_message if isinstance(exc, BotError) else "⚠️ نشست ساخت محصول ناقص شد؛ دوباره تلاش کنید."
+        await state.clear()
+        await message.answer(msg, reply_markup=admin_menu_keyboard())
+        return
+
+    await state.clear()
+    await message.answer(
+        "✅ آیتم جدید Gemini با موفقیت اضافه شد!\n"
+        "می‌توانید همین الان موجودی انبارش را هم با دکمه زیر اضافه کنید:\n\n"
+        + _render_product_card(item),
+        reply_markup=admin_product_manage_keyboard(item),
+    )
+
+
+@router.message(AdminStates.wizard_traffic)
+async def msg_wizard_traffic(
+    message: Message,
+    state: FSMContext,
+    services: ServiceContainer,
+    db_user: User,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_msg(message, services, is_admin):
+        return
+    try:
+        gb = parse_non_negative_int(message.text or "", max_value=100_000, field_name="حجم (گیگابایت)")
+    except BotError as exc:
+        await message.answer(exc.user_message, reply_markup=cancel_flow_keyboard())
+        return
+
+    data = await state.get_data()
+    try:
+        days = int(data.get("wizard_days", 0))
+        product = await services.shop.create_product(
+            admin_id=db_user.id,
+            category=ProductCategory(str(data["wizard_category"])),
+            title=str(data["wizard_title"]),
+            description=str(data["wizard_description"]),
+            price_toman=int(data["wizard_price"]),
+            delivery_mode=DeliveryMode(str(data["wizard_delivery_mode"])),
+            duration_days=days if days > 0 else None,
+            traffic_gb=gb if gb > 0 else None,
+        )
+        item = await services.shop.get_product(product.id)
+    except (KeyError, ValueError, BotError) as exc:
+        msg = exc.user_message if isinstance(exc, BotError) else "⚠️ نشست ساخت محصول ناقص شد؛ دوباره تلاش کنید."
+        await state.clear()
+        await message.answer(msg, reply_markup=admin_menu_keyboard())
+        return
+
+    await state.clear()
+    await message.answer(
+        "✅ سرویس جدید VPN با موفقیت اضافه شد!\n"
+        "می‌توانید همین الان کانفیگ‌های این سرویس را با دکمه «افزودن به انبار» اضافه کنید:\n\n"
+        + _render_product_card(item),
+        reply_markup=admin_product_manage_keyboard(item),
+    )
+
+
 @router.callback_query(AdminCB.filter(F.action == "stock_products"))
 async def cb_stock_products(
     callback: CallbackQuery,
@@ -503,11 +1018,11 @@ async def cb_stock_products(
         return
     items = await services.shop.list_products(active_only=False)
     await callback.answer()
-    if callback.message:
-        await callback.message.edit_text(
-            "➕ محصولی را که می‌خواهید موجودی (کانفیگ VPN یا اکانت Gemini) به آن اضافه کنید انتخاب نمایید:",
-            reply_markup=admin_stock_products_keyboard(items),
-        )
+    await _safe_edit_or_send(
+        callback,
+        "➕ محصولی را که می‌خواهید موجودی (کانفیگ VPN یا اکانت Gemini) به آن اضافه کنید انتخاب نمایید:",
+        reply_markup=admin_stock_products_keyboard(items),
+    )
 
 
 @router.callback_query(AdminCB.filter(F.action == "add_stock_pick"))
@@ -520,6 +1035,7 @@ async def cb_add_stock_pick(
 ) -> None:
     if not await _ensure_admin_cb(callback, services, is_admin):
         return
+    await state.clear()
     await state.update_data(stock_product_id=callback_data.target_id)
     await state.set_state(AdminStates.waiting_add_stock_payloads)
     await callback.answer()
@@ -562,11 +1078,13 @@ async def msg_add_stock_payloads(
         return
 
     await state.clear()
+    item = await services.shop.get_product(res.product.id)
     await message.answer(
         f"✅ انبار محصول <b>{escape_html(res.product.title)}</b> بروزرسانی شد.\n"
         f"• اضافه‌شده (رمزنگاری‌شده): <b>{res.added_count}</b> مورد\n"
-        f"• تکراری ردشده: <b>{res.skipped_duplicates}</b> مورد",
-        reply_markup=admin_menu_keyboard(),
+        f"• تکراری ردشده: <b>{res.skipped_duplicates}</b> مورد\n\n"
+        + _render_product_card(item),
+        reply_markup=admin_product_manage_keyboard(item),
     )
 
 

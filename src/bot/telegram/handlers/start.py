@@ -9,20 +9,48 @@ from aiogram.types import CallbackQuery, Message
 
 from bot.core.exceptions import BotError
 from bot.core.validators import escape_html, format_toman
-from bot.db.models import OrderStatus, User
+from bot.db.models import OrderStatus, User, UserGender
 from bot.services.container import ServiceContainer
-from bot.telegram.callbacks import NavCB, OrderCB
-from bot.telegram.keyboards import back_home_keyboard, main_menu_keyboard, user_orders_keyboard
+from bot.services.user_service import UserService
+from bot.telegram.callbacks import NavCB, OrderCB, ProfileCB
+from bot.telegram.keyboards import (
+    back_home_keyboard,
+    cancel_flow_keyboard,
+    gender_select_keyboard,
+    main_menu_keyboard,
+    profile_menu_keyboard,
+    user_orders_keyboard,
+)
+from bot.telegram.states import CheckoutStates, ProfileStates
 
 router = Router(name="start")
 
 
 def _home_text(user: User) -> str:
+    shown_name = UserService.display_name(user)
+    gender_badge = ""
+    if user.gender == UserGender.MALE.value:
+        gender_badge = " 👦"
+    elif user.gender == UserGender.FEMALE.value:
+        gender_badge = " 👧"
     return (
-        f"👋 سلام <b>{escape_html(user.full_name)}</b> خوش آمدید!\n\n"
+        f"👋 سلام <b>{escape_html(shown_name)}</b>{gender_badge} خوش آمدید!\n\n"
         f"🛡️ فروشگاه خودکار <b>VPN</b> و <b>اشتراک Gemini</b>\n"
         f"💳 موجودی فعلی کیف پول شما: <b>{format_toman(int(user.balance))}</b>\n\n"
         f"از منوی زیر بخش مورد نظر خود را انتخاب کنید:"
+    )
+
+
+def _profile_text(user: User) -> str:
+    nick = escape_html(user.nickname) if user.nickname else "تنظیم نشده"
+    gender = UserService.gender_label(user.gender)
+    status = "✅ تکمیل (مجاز به استفاده از کد تخفیف)" if UserService.is_profile_complete(user) else "⚠️ ناقص (برای استفاده از کد تخفیف تکمیل کنید)"
+    return (
+        "👤 <b>پروفایل کاربری شما</b>\n\n"
+        f"• آیدی عددی تلگرام: <code>{user.id}</code>\n"
+        f"• نیک‌نیم شما: <b>{nick}</b>\n"
+        f"• جنسیت: <b>{gender}</b>\n"
+        f"• وضعیت پروفایل: {status}"
     )
 
 
@@ -68,6 +96,156 @@ async def cmd_cancel(
     await message.answer(
         "❌ عملیات لغو شد.\n\n" + _home_text(fresh_user),
         reply_markup=main_menu_keyboard(is_admin=is_admin),
+    )
+
+
+@router.message(Command("myid"))
+async def cmd_myid(
+    message: Message,
+    db_user: User,
+    is_admin: bool,
+) -> None:
+    role_line = (
+        "✅ وضعیت ادمین: <b>فعال (می‌توانید /admin را بزنید)</b>"
+        if is_admin
+        else (
+            "👤 وضعیت ادمین: <b>غیرفعال</b>\n"
+            "اگر مالک ربات هستید، عدد بالا را در فایل <code>.env</code> جلوی <code>ADMIN_IDS=</code> "
+            "قرار دهید و ربات را ری‌استارت کنید."
+        )
+    )
+    await message.answer(
+        f"🆔 آیدی عددی تلگرام شما:\n<code>{db_user.id}</code>\n\n{role_line}",
+        reply_markup=back_home_keyboard(),
+    )
+
+
+@router.message(Command("profile"))
+async def cmd_profile(
+    message: Message,
+    state: FSMContext,
+    services: ServiceContainer,
+    db_user: User,
+) -> None:
+    await state.clear()
+    fresh_user = await services.users.get_user(db_user.id) or db_user
+    await message.answer(_profile_text(fresh_user), reply_markup=profile_menu_keyboard())
+
+
+@router.callback_query(NavCB.filter(F.action == "profile"))
+async def cb_profile(
+    callback: CallbackQuery,
+    state: FSMContext,
+    services: ServiceContainer,
+    db_user: User,
+) -> None:
+    await state.clear()
+    fresh_user = await services.users.get_user(db_user.id) or db_user
+    await callback.answer()
+    await _edit_or_send(callback, _profile_text(fresh_user), reply_markup=profile_menu_keyboard())
+
+
+@router.callback_query(ProfileCB.filter(F.action == "edit_gender"))
+async def cb_edit_gender(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await _edit_or_send(
+        callback,
+        "⚧️ لطفاً جنسیت خود را انتخاب کنید:",
+        reply_markup=gender_select_keyboard(),
+    )
+
+
+@router.callback_query(ProfileCB.filter(F.action == "edit_nickname"))
+async def cb_edit_nickname(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(ProfileStates.waiting_nickname)
+    await callback.answer()
+    if callback.message:
+        await callback.message.answer(
+            "✏️ نیک‌نیم (لقب دلخواه) خود را وارد کنید (۲ تا ۳۲ کاراکتر):",
+            reply_markup=cancel_flow_keyboard(),
+        )
+
+
+@router.callback_query(ProfileCB.filter(F.action == "pick_gender"))
+async def cb_pick_gender(
+    callback: CallbackQuery,
+    callback_data: ProfileCB,
+    state: FSMContext,
+    services: ServiceContainer,
+    db_user: User,
+) -> None:
+    try:
+        gender = UserGender(callback_data.value)
+        updated = await services.users.update_profile(user_id=db_user.id, gender=gender)
+    except (ValueError, BotError) as exc:
+        msg = exc.user_message if isinstance(exc, BotError) else "❌ انتخاب جنسیت نامعتبر است."
+        await callback.answer(msg[:200], show_alert=True)
+        return
+
+    await callback.answer("✅ جنسیت شما ثبت شد!")
+    data = await state.get_data()
+    if data.get("profile_return_to") == "coupon":
+        if not updated.nickname:
+            await state.set_state(ProfileStates.waiting_nickname)
+            await _edit_or_send(
+                callback,
+                f"✅ جنسیت شما ({UserService.gender_label(updated.gender)}) ثبت شد.\n\n"
+                "✏️ حالا یک <b>نیک‌نیم (لقب دلخواه)</b> برای خودتان وارد کنید (۲ تا ۳۲ کاراکتر) تا به مرحله ثبت کد تخفیف برویم:",
+                reply_markup=cancel_flow_keyboard(),
+            )
+            return
+        await state.update_data(profile_return_to=None)
+        await state.set_state(CheckoutStates.waiting_coupon)
+        await _edit_or_send(
+            callback,
+            "✅ پروفایل شما کامل شد!\n\n🎟️ حالا <b>کد تخفیف</b> خود را ارسال کنید:",
+            reply_markup=cancel_flow_keyboard(),
+        )
+        return
+
+    await state.clear()
+    await _edit_or_send(callback, _profile_text(updated), reply_markup=profile_menu_keyboard())
+
+
+@router.message(ProfileStates.waiting_nickname)
+async def msg_set_nickname(
+    message: Message,
+    state: FSMContext,
+    services: ServiceContainer,
+    db_user: User,
+) -> None:
+    try:
+        updated = await services.users.update_profile(
+            user_id=db_user.id,
+            nickname=message.text or "",
+        )
+    except BotError as exc:
+        await message.answer(exc.user_message, reply_markup=cancel_flow_keyboard())
+        return
+
+    data = await state.get_data()
+    if data.get("profile_return_to") == "coupon":
+        if not updated.gender:
+            await state.set_state(None)
+            await message.answer(
+                f"✅ نیک‌نیم <b>{escape_html(updated.nickname)}</b> ثبت شد.\n\n"
+                "⚧️ حالا جنسیت خود را انتخاب کنید:",
+                reply_markup=gender_select_keyboard(),
+            )
+            return
+        await state.update_data(profile_return_to=None)
+        await state.set_state(CheckoutStates.waiting_coupon)
+        await message.answer(
+            f"✅ عالی <b>{escape_html(updated.nickname)}</b>! پروفایل شما کامل شد.\n\n"
+            "🎟️ حالا <b>کد تخفیف</b> خود را ارسال کنید:",
+            reply_markup=cancel_flow_keyboard(),
+        )
+        return
+
+    await state.clear()
+    await message.answer(
+        "✅ نیک‌نیم شما با موفقیت ثبت شد!\n\n" + _profile_text(updated),
+        reply_markup=profile_menu_keyboard(),
     )
 
 

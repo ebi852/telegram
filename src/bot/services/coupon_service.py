@@ -16,11 +16,12 @@ from bot.core.exceptions import (
     CouponError,
     DuplicateSubmissionError,
     NotFoundError,
+    ProfileIncompleteError,
     ValidationError,
 )
 from bot.core.validators import validate_coupon_code
 from bot.db.engine import DatabaseManager
-from bot.db.models import Coupon, CouponUsage, Product, ProductCategory, utcnow
+from bot.db.models import Coupon, CouponUsage, Product, ProductCategory, User, UserGender, utcnow
 from bot.services.audit_service import record_audit
 
 
@@ -77,7 +78,15 @@ async def validate_and_price_coupon_in_tx(
     product_category: str,
     unit_price: int,
 ) -> tuple[Coupon, int]:
-    """Validate a coupon against ownership, expiry, limits, category, and prior user usage."""
+    """Validate user profile completion + coupon ownership, expiry, limits, category, and prior usage."""
+    user = await session.get(User, user_id)
+    if (
+        user is None
+        or user.gender not in {UserGender.MALE.value, UserGender.FEMALE.value}
+        or not (user.nickname and user.nickname.strip())
+    ):
+        raise ProfileIncompleteError()
+
     normalized = validate_coupon_code(code)
     stmt = select(Coupon).where(Coupon.code == normalized)
     if not is_sqlite:

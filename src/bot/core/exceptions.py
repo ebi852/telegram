@@ -105,6 +105,18 @@ class CouponError(BotError):
     """Raised when a discount coupon is invalid, expired, exhausted, or belongs to someone else."""
 
 
+class ProfileIncompleteError(BotError):
+    """Raised when a user tries to use a discount coupon before setting gender & nickname."""
+
+    def __init__(
+        self,
+        user_message: str = (
+            "👤 برای استفاده از کد تخفیف، ابتدا باید جنسیت (پسر یا دختر) و نیک‌نیم خود را ثبت کنید."
+        ),
+    ) -> None:
+        super().__init__(user_message)
+
+
 class RateLimitExceededError(BotError):
     """Raised when a user exceeds rate limits."""
 

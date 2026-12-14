@@ -29,6 +29,11 @@ class GameCB(CallbackData, prefix="game"):
     action: str  # menu, wheel, dice
 
 
+class ProfileCB(CallbackData, prefix="prof"):
+    action: str  # edit_gender, edit_nickname, pick_gender
+    value: str = ""  # MALE, FEMALE
+
+
 class AdminCB(CallbackData, prefix="adm"):
     action: str
     target_id: int = 0

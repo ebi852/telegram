@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Annotated, Any
 
 from cryptography.fernet import Fernet
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
-from bot.core.validators import validate_chat_identifier, validate_invite_link, validate_text
+from bot.core.validators import (
+    normalize_digits,
+    validate_chat_identifier,
+    validate_invite_link,
+    validate_text,
+)
 
 
 class ForcedChannelSeed(BaseModel):
@@ -46,7 +51,7 @@ class Settings(BaseSettings):
     )
 
     bot_token: SecretStr
-    admin_ids: tuple[int, ...] = Field(default=())
+    admin_ids: Annotated[tuple[int, ...], NoDecode] = Field(default=())
     encryption_key: SecretStr
     database_url: str = "sqlite+aiosqlite:///./data/bot.db"
 
@@ -84,10 +89,13 @@ class Settings(BaseSettings):
         if isinstance(value, int):
             ids = [value]
         elif isinstance(value, str):
-            parts = [p.strip() for p in value.split(",") if p.strip()]
+            cleaned = normalize_digits(value).strip()
+            if cleaned.startswith("[") and cleaned.endswith("]"):
+                cleaned = cleaned[1:-1]
+            parts = [p.strip().strip('"').strip("'") for p in cleaned.split(",") if p.strip()]
             ids = [int(p) for p in parts]
         elif isinstance(value, (list, tuple, set)):
-            ids = [int(v) for v in value]
+            ids = [int(normalize_digits(str(v)).strip()) for v in value]
         else:
             raise ValueError("ADMIN_IDS must be a comma-separated list of positive integers")
         for uid in ids:

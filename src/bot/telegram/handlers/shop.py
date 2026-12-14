@@ -8,20 +8,22 @@ from aiogram import Bot, F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
-from bot.core.exceptions import BotError
+from bot.core.exceptions import BotError, ProfileIncompleteError
 from bot.core.validators import escape_html, format_toman, validate_text
 from bot.db.models import DeliveryMode, OrderStatus, ProductCategory, User
 from bot.services.container import ServiceContainer
 from bot.services.shop_service import CheckoutPreview
+from bot.services.user_service import UserService
 from bot.telegram.callbacks import NavCB, ProductCB
 from bot.telegram.keyboards import (
     admin_order_action_keyboard,
     back_home_keyboard,
     cancel_flow_keyboard,
+    gender_select_keyboard,
     product_checkout_keyboard,
     product_list_keyboard,
 )
-from bot.telegram.states import CheckoutStates
+from bot.telegram.states import CheckoutStates, ProfileStates
 
 logger = logging.getLogger(__name__)
 router = Router(name="shop")
@@ -155,8 +157,32 @@ async def cb_apply_coupon(
     callback: CallbackQuery,
     callback_data: ProductCB,
     state: FSMContext,
+    services: ServiceContainer,
+    db_user: User,
 ) -> None:
+    fresh = await services.users.get_user(db_user.id) or db_user
     await state.update_data(checkout_product_id=callback_data.product_id)
+
+    if not UserService.is_profile_complete(fresh):
+        await state.update_data(profile_return_to="coupon")
+        await callback.answer()
+        if not fresh.gender:
+            await state.set_state(None)
+            if callback.message:
+                await callback.message.answer(
+                    "🎟️ <b>تکمیل سریع پروفایل برای استفاده از کد تخفیف</b>\n\n"
+                    "قبل از ثبت کد تخفیف، لطفاً مشخص کنید <b>پسر</b> هستید یا <b>دختر</b> و یک <b>نیک‌نیم</b> برای خودتان انتخاب کنید 👇",
+                    reply_markup=gender_select_keyboard(),
+                )
+            return
+        await state.set_state(ProfileStates.waiting_nickname)
+        if callback.message:
+            await callback.message.answer(
+                "✏️ برای تکمیل پروفایل و اعمال کد تخفیف، یک <b>نیک‌نیم (لقب دلخواه)</b> برای خودتان وارد کنید (۲ تا ۳۲ کاراکتر):",
+                reply_markup=cancel_flow_keyboard(),
+            )
+        return
+
     await state.set_state(CheckoutStates.waiting_coupon)
     await callback.answer()
     if callback.message:
@@ -212,6 +238,14 @@ async def msg_coupon_code(
             product_id=product_id,
             coupon_code=(message.text or "").strip(),
         )
+    except ProfileIncompleteError:
+        await state.update_data(profile_return_to="coupon")
+        await state.set_state(None)
+        await message.answer(
+            "👤 برای استفاده از کد تخفیف ابتدا جنسیت (پسر یا دختر) و نیک‌نیم خود را مشخص کنید:",
+            reply_markup=gender_select_keyboard(),
+        )
+        return
     except BotError as exc:
         await message.answer(exc.user_message, reply_markup=cancel_flow_keyboard())
         return
@@ -265,6 +299,14 @@ async def msg_customer_note(
             product_id=product_id,
             coupon_code=data.get("checkout_coupon"),
         )
+    except ProfileIncompleteError:
+        await state.update_data(profile_return_to="coupon")
+        await state.set_state(None)
+        await message.answer(
+            "👤 برای استفاده از کد تخفیف ابتدا جنسیت (پسر یا دختر) و نیک‌نیم خود را مشخص کنید:",
+            reply_markup=gender_select_keyboard(),
+        )
+        return
     except BotError as exc:
         await message.answer(exc.user_message, reply_markup=cancel_flow_keyboard())
         return
@@ -344,14 +386,16 @@ async def cb_purchase_product(
             await callback.message.answer(text, reply_markup=back_home_keyboard())
 
         # Notify admins for manual fulfillment
-        username_str = f"@{escape_html(db_user.username)}" if db_user.username else "ندارد"
+        fresh_buyer = await services.users.get_user(db_user.id) or db_user
+        username_str = f"@{escape_html(fresh_buyer.username)}" if fresh_buyer.username else "ندارد"
         note_str = escape_html(order.customer_note) if order.customer_note else "ندارد"
+        profile_str = f"{escape_html(UserService.display_name(fresh_buyer))} ({UserService.gender_label(fresh_buyer.gender)})"
         admin_text = (
             f"📦 <b>سفارش جدید در انتظار تحویل دستی #{order.id}</b>\n\n"
             f"• دسته‌بندی: <code>{escape_html(order.product_category)}</code>\n"
             f"• محصول: <b>{escape_html(order.product_title_snapshot)}</b>\n"
             f"• مبلغ پرداختی: <b>{format_toman(int(order.final_price_toman))}</b>\n"
-            f"• کاربر: <b>{escape_html(db_user.full_name)}</b> ({username_str} | <code>{db_user.id}</code>)\n"
+            f"• کاربر: <b>{profile_str}</b> ({username_str} | <code>{fresh_buyer.id}</code>)\n"
             f"• یادداشت مشتری: {note_str}"
         )
         kb = admin_order_action_keyboard(order)

@@ -9,7 +9,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import ErrorEvent
+from aiogram.types import BotCommand, ErrorEvent
 
 from bot.config import Settings
 from bot.core.logging_setup import configure_logging
@@ -71,9 +71,26 @@ async def run_bot() -> None:
     )
     dp = build_dispatcher(services)
 
-    logger.info("Bot starting up with %d admin(s) configured.", len(settings.admin_ids))
+    logger.info(
+        "Bot starting up with %d admin(s) configured: %s",
+        len(settings.admin_ids),
+        list(settings.admin_ids),
+    )
     try:
         await bot.delete_webhook(drop_pending_updates=True)
+        try:
+            await bot.set_my_commands(
+                [
+                    BotCommand(command="start", description="شروع و منوی اصلی"),
+                    BotCommand(command="wallet", description="کیف پول، چک موجودی و واریز"),
+                    BotCommand(command="profile", description="پروفایل (نیک‌نیم و جنسیت)"),
+                    BotCommand(command="myid", description="مشاهده آیدی عددی و وضعیت ادمین"),
+                    BotCommand(command="admin", description="ورود به پنل مدیریت ادمین"),
+                    BotCommand(command="cancel", description="لغو عملیات فعلی"),
+                ]
+            )
+        except Exception as cmd_exc:
+            logger.warning("Could not register Telegram bot commands: %s", type(cmd_exc).__name__)
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         await bot.session.close()

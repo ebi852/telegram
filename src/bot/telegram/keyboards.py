@@ -4,9 +4,25 @@ from __future__ import annotations
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from bot.db.models import DepositRequest, ForcedChannel, Order, OrderStatus, ProductCategory
+from bot.db.models import (
+    DeliveryMode,
+    DepositRequest,
+    ForcedChannel,
+    Order,
+    OrderStatus,
+    ProductCategory,
+    UserGender,
+)
 from bot.services.shop_service import CheckoutPreview, ProductWithStock
-from bot.telegram.callbacks import AdminCB, DepositCB, GameCB, NavCB, OrderCB, ProductCB
+from bot.telegram.callbacks import (
+    AdminCB,
+    DepositCB,
+    GameCB,
+    NavCB,
+    OrderCB,
+    ProductCB,
+    ProfileCB,
+)
 
 
 def main_menu_keyboard(*, is_admin: bool = False) -> InlineKeyboardMarkup:
@@ -42,6 +58,10 @@ def main_menu_keyboard(*, is_admin: bool = False) -> InlineKeyboardMarkup:
             ),
         ],
         [
+            InlineKeyboardButton(
+                text="👤 پروفایل من (نیک‌نیم و جنسیت)",
+                callback_data=NavCB(action="profile").pack(),
+            ),
             InlineKeyboardButton(
                 text="📞 راهنما و پشتیبانی",
                 callback_data=NavCB(action="support").pack(),
@@ -88,6 +108,53 @@ def cancel_flow_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="❌ انصراف", callback_data=NavCB(action="cancel").pack())]
+        ]
+    )
+
+
+def profile_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="⚧️ انتخاب / تغییر جنسیت (پسر / دختر)",
+                    callback_data=ProfileCB(action="edit_gender").pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="✏️ ثبت / تغییر نیک‌نیم",
+                    callback_data=ProfileCB(action="edit_nickname").pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🏠 بازگشت به منوی اصلی",
+                    callback_data=NavCB(action="home").pack(),
+                )
+            ],
+        ]
+    )
+
+
+def gender_select_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="👦 پسر هستم",
+                    callback_data=ProfileCB(
+                        action="pick_gender", value=UserGender.MALE.value
+                    ).pack(),
+                ),
+                InlineKeyboardButton(
+                    text="👧 دختر هستم",
+                    callback_data=ProfileCB(
+                        action="pick_gender", value=UserGender.FEMALE.value
+                    ).pack(),
+                ),
+            ],
+            [InlineKeyboardButton(text="❌ انصراف", callback_data=NavCB(action="cancel").pack())],
         ]
     )
 
@@ -283,6 +350,16 @@ def admin_menu_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
+                    text="🛡️ مدیریت و بروزرسانی VPN",
+                    callback_data=AdminCB(action="manage_vpn").pack(),
+                ),
+                InlineKeyboardButton(
+                    text="✨ مدیریت و افزودن Gemini",
+                    callback_data=AdminCB(action="manage_gemini").pack(),
+                ),
+            ],
+            [
+                InlineKeyboardButton(
                     text="📥 واریزی‌های در انتظار تایید",
                     callback_data=AdminCB(action="pending_deposits").pack(),
                 ),
@@ -293,50 +370,190 @@ def admin_menu_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
-                    text="➕ افزودن موجودی انبار (VPN/Gemini)",
+                    text="➕ شارژ انبار (کانفیگ/اکانت)",
                     callback_data=AdminCB(action="stock_products").pack(),
                 ),
                 InlineKeyboardButton(
-                    text="🛍️ افزودن محصول جدید",
-                    callback_data=AdminCB(action="new_product").pack(),
+                    text="📢 کانال‌های جوین اجباری",
+                    callback_data=AdminCB(action="channels").pack(),
                 ),
             ],
             [
-                InlineKeyboardButton(
-                    text="📢 مدیریت کانال‌های جوین اجباری",
-                    callback_data=AdminCB(action="channels").pack(),
-                ),
                 InlineKeyboardButton(
                     text="🎟️ ساخت کد تخفیف",
                     callback_data=AdminCB(action="create_coupon").pack(),
                 ),
-            ],
-            [
                 InlineKeyboardButton(
                     text="💰 تغییر موجودی کاربر",
                     callback_data=AdminCB(action="adjust_balance").pack(),
                 ),
+            ],
+            [
                 InlineKeyboardButton(
                     text="🚫 بن / رفع بن کاربر",
                     callback_data=AdminCB(action="ban_user").pack(),
                 ),
-            ],
-            [
                 InlineKeyboardButton(
                     text="📊 آمار سیستم",
                     callback_data=AdminCB(action="stats").pack(),
                 ),
+            ],
+            [
                 InlineKeyboardButton(
                     text="🛡️ گزارش امنیتی (Audit Log)",
                     callback_data=AdminCB(action="audit").pack(),
                 ),
+                InlineKeyboardButton(
+                    text="🏠 منوی اصلی",
+                    callback_data=NavCB(action="home").pack(),
+                ),
+            ],
+        ]
+    )
+
+
+def admin_category_products_keyboard(
+    items: list[ProductWithStock],
+    *,
+    category: ProductCategory,
+) -> InlineKeyboardMarkup:
+    add_label = (
+        "➕ افزودن سرویس جدید VPN"
+        if category == ProductCategory.VPN
+        else "➕ افزودن آیتم جدید Gemini"
+    )
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text=add_label,
+                callback_data=AdminCB(action="wizard_start", extra=category.value).pack(),
+            )
+        ]
+    ]
+    for item in items:
+        p = item.product
+        dot = "🟢" if p.is_active else "🔴"
+        label = f"{dot} {p.title[:28]} | {p.price_toman:,}ت | انبار:{item.available_stock}"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=label[:64],
+                    callback_data=AdminCB(action="manage_prod", target_id=p.id).pack(),
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton(text="🔙 پنل مدیریت", callback_data=AdminCB(action="menu").pack())])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_product_manage_keyboard(item: ProductWithStock) -> InlineKeyboardMarkup:
+    p = item.product
+    is_vpn = p.category == ProductCategory.VPN.value
+    back_action = "manage_vpn" if is_vpn else "manage_gemini"
+    toggle_label = "🔴 غیرفعال کردن محصول" if p.is_active else "🟢 فعال کردن محصول"
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text="✏️ تغییر عنوان",
+                callback_data=AdminCB(action="edit_prod", target_id=p.id, extra="title").pack(),
+            ),
+            InlineKeyboardButton(
+                text="💰 بروزرسانی قیمت",
+                callback_data=AdminCB(action="edit_prod", target_id=p.id, extra="price").pack(),
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text="📄 تغییر توضیحات",
+                callback_data=AdminCB(action="edit_prod", target_id=p.id, extra="desc").pack(),
+            ),
+            InlineKeyboardButton(
+                text="🚚 تغییر روش تحویل",
+                callback_data=AdminCB(action="edit_mode", target_id=p.id).pack(),
+            ),
+        ],
+    ]
+    spec_row = [
+        InlineKeyboardButton(
+            text="⏱️ تغییر مدت (روز)",
+            callback_data=AdminCB(action="edit_prod", target_id=p.id, extra="days").pack(),
+        )
+    ]
+    if is_vpn:
+        spec_row.append(
+            InlineKeyboardButton(
+                text="📶 تغییر حجم (گیگ)",
+                callback_data=AdminCB(action="edit_prod", target_id=p.id, extra="gb").pack(),
+            )
+        )
+    rows.append(spec_row)
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=f"➕ افزودن به انبار (موجود: {item.available_stock})",
+                callback_data=AdminCB(action="add_stock_pick", target_id=p.id).pack(),
+            ),
+            InlineKeyboardButton(
+                text="🗑️ پاکسازی انبار",
+                callback_data=AdminCB(action="clear_stock", target_id=p.id).pack(),
+            ),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=toggle_label,
+                callback_data=AdminCB(
+                    action="toggle_product",
+                    target_id=p.id,
+                    extra="0" if p.is_active else "1",
+                ).pack(),
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(text="🔙 لیست این دسته", callback_data=AdminCB(action=back_action).pack()),
+            InlineKeyboardButton(text="🔐 پنل مدیریت", callback_data=AdminCB(action="menu").pack()),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_delivery_mode_keyboard(*, action: str, target_id: int = 0) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🔄 ترکیبی: خودکار از انبار، در صورت نبود دستی (پیشنهادی)",
+                    callback_data=AdminCB(
+                        action=action,
+                        target_id=target_id,
+                        extra=DeliveryMode.AUTO_OR_MANUAL.value,
+                    ).pack(),
+                )
             ],
             [
                 InlineKeyboardButton(
-                    text="🏠 بازگشت به منوی اصلی",
-                    callback_data=NavCB(action="home").pack(),
+                    text="⚡ فقط تحویل خودکار از انبار (AUTO_STOCK)",
+                    callback_data=AdminCB(
+                        action=action,
+                        target_id=target_id,
+                        extra=DeliveryMode.AUTO_STOCK.value,
+                    ).pack(),
                 )
             ],
+            [
+                InlineKeyboardButton(
+                    text="👨‍💻 فقط تحویل دستی توسط ادمین (MANUAL)",
+                    callback_data=AdminCB(
+                        action=action,
+                        target_id=target_id,
+                        extra=DeliveryMode.MANUAL.value,
+                    ).pack(),
+                )
+            ],
+            [InlineKeyboardButton(text="❌ انصراف", callback_data=NavCB(action="cancel").pack())],
         ]
     )
 

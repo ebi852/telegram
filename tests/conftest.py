@@ -12,6 +12,7 @@ import pytest
 from bot.config import Settings
 from bot.core.crypto import PayloadCipher
 from bot.db.engine import DatabaseManager
+from bot.db.models import UserGender
 from bot.services.container import ServiceContainer
 
 ADMIN_ID = 9001
@@ -107,6 +108,8 @@ async def seeded_users(services: ServiceContainer) -> dict[str, int]:
     await services.users.upsert_user(user_id=ADMIN_2_ID, username="admin2", full_name="Admin Two")
     await services.users.upsert_user(user_id=USER_A_ID, username="user_a", full_name="User A")
     await services.users.upsert_user(user_id=USER_B_ID, username="user_b", full_name="User B")
+    await services.users.update_profile(user_id=USER_A_ID, gender=UserGender.MALE, nickname="Arash")
+    await services.users.update_profile(user_id=USER_B_ID, gender=UserGender.FEMALE, nickname="Sara")
     return {
         "admin": ADMIN_ID,
         "admin2": ADMIN_2_ID,

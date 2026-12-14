@@ -169,6 +169,20 @@ def validate_text(
     return cleaned
 
 
+def validate_nickname(raw: str) -> str:
+    """Validate a user's self-chosen display nickname (2..32 chars, single-line, safe)."""
+    cleaned = validate_text(
+        raw,
+        min_len=2,
+        max_len=32,
+        allow_newlines=False,
+        field_name="نیک‌نیم",
+    )
+    if not any(ch.isalnum() for ch in cleaned):
+        raise ValidationError("❌ نیک‌نیم باید حداقل شامل حروف یا عدد معتبر باشد.")
+    return cleaned
+
+
 def validate_chat_identifier(raw: str) -> str:
     """Validate Telegram channel username (@channel) or numeric channel ID (-100...)."""
     if not isinstance(raw, str):

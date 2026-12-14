@@ -7,8 +7,13 @@ from dataclasses import dataclass
 from sqlalchemy import desc, func, select
 
 from bot.config import Settings
-from bot.core.exceptions import AuthorizationError, NotFoundError, ValidationError
-from bot.core.validators import validate_text
+from bot.core.exceptions import (
+    AuthorizationError,
+    BannedUserError,
+    NotFoundError,
+    ValidationError,
+)
+from bot.core.validators import validate_nickname, validate_text
 from bot.db.engine import DatabaseManager
 from bot.db.models import (
     DepositRequest,
@@ -16,6 +21,7 @@ from bot.db.models import (
     Order,
     OrderStatus,
     User,
+    UserGender,
     WalletTransaction,
     WalletTxType,
     utcnow,
@@ -89,6 +95,66 @@ class UserService:
     async def get_user(self, user_id: int) -> User | None:
         async with self.db.session() as session:
             return await session.get(User, user_id)
+
+    @staticmethod
+    def is_profile_complete(user: User) -> bool:
+        """Check whether user has selected gender (boy/girl) and set a nickname."""
+        return bool(
+            user.gender in {UserGender.MALE.value, UserGender.FEMALE.value}
+            and user.nickname
+            and user.nickname.strip()
+        )
+
+    @staticmethod
+    def display_name(user: User) -> str:
+        """Return user's chosen nickname if set, otherwise Telegram full_name."""
+        return user.nickname.strip() if user.nickname and user.nickname.strip() else user.full_name
+
+    @staticmethod
+    def gender_label(gender: str | None) -> str:
+        if gender == UserGender.MALE.value:
+            return "پسر 👦"
+        if gender == UserGender.FEMALE.value:
+            return "دختر 👧"
+        return "تنظیم نشده"
+
+    async def update_profile(
+        self,
+        *,
+        user_id: int,
+        gender: UserGender | None = None,
+        nickname: str | None = None,
+    ) -> User:
+        """Validate and persist user's gender (boy/girl) and custom nickname."""
+        if gender is None and nickname is None:
+            raise ValidationError("❌ حداقل یکی از فیلدهای جنسیت یا نیک‌نیم باید مشخص شود.")
+        if gender is not None and not isinstance(gender, UserGender):
+            raise ValidationError("❌ جنسیت باید «پسر» یا «دختر» باشد.")
+        clean_nickname = validate_nickname(nickname) if nickname is not None else None
+
+        async with self.db.write_transaction() as session:
+            user = await session.get(User, user_id)
+            if user is None:
+                raise NotFoundError("❌ حساب کاربری یافت نشد. ابتدا /start را بزنید.")
+            if user.is_banned:
+                raise BannedUserError()
+            if gender is not None:
+                user.gender = gender.value
+            if clean_nickname is not None:
+                user.nickname = clean_nickname
+            user.updated_at = utcnow()
+            await record_audit(
+                session,
+                actor_id=user_id,
+                action="USER_PROFILE_UPDATED",
+                target_type="user",
+                target_id=user_id,
+                details={
+                    "gender": user.gender,
+                    "has_nickname": bool(user.nickname),
+                },
+            )
+            return user
 
     async def get_wallet_summary(self, user_id: int, *, tx_limit: int = 10) -> WalletSummary:
         """Return detailed balance breakdown and recent ledger transactions for a user."""
