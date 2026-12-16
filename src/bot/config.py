@@ -55,6 +55,8 @@ class Settings(BaseSettings):
     admin_usernames: Annotated[tuple[str, ...], NoDecode] = Field(default=())
     encryption_key: SecretStr
     database_url: str = "sqlite+aiosqlite:///./data/bot.db"
+    fsm_storage: str = "db"  # db (persistent SQLite/PostgreSQL), redis, or memory
+    redis_url: str = ""
 
     card_number: str = "6037-9975-0000-0000"
     card_holder: str = "نام صاحب کارت"
@@ -177,10 +179,28 @@ class Settings(BaseSettings):
             raise ValueError("BOT_TOKEN must be a valid Telegram BotFather token.")
         return value
 
+    @field_validator("fsm_storage")
+    @classmethod
+    def _validate_fsm_storage(cls, value: str) -> str:
+        cleaned = value.strip().lower() or "db"
+        if cleaned not in {"db", "redis", "memory"}:
+            raise ValueError("FSM_STORAGE must be one of: db, redis, memory")
+        return cleaned
+
+    @field_validator("redis_url")
+    @classmethod
+    def _validate_redis_url(cls, value: str) -> str:
+        cleaned = value.strip()
+        if cleaned and not cleaned.startswith(("redis://", "rediss://")):
+            raise ValueError("REDIS_URL must start with redis:// or rediss://")
+        return cleaned
+
     @model_validator(mode="after")
     def _validate_relationships(self) -> Settings:
         if self.min_deposit_amount > self.max_deposit_amount:
             raise ValueError("MIN_DEPOSIT_AMOUNT cannot exceed MAX_DEPOSIT_AMOUNT")
+        if self.fsm_storage == "redis" and not self.redis_url:
+            raise ValueError("REDIS_URL is required when FSM_STORAGE=redis")
         if not self.admin_ids and not self.admin_usernames:
             raise ValueError(
                 "At least one superuser must be configured via ADMIN_IDS or ADMIN_USERNAMES"
@@ -226,8 +246,11 @@ class Settings(BaseSettings):
 
     def secrets_for_redaction(self) -> tuple[str, ...]:
         """Return secrets that must never appear in logs."""
-        return (
+        items = [
             self.bot_token.get_secret_value(),
             self.encryption_key.get_secret_value(),
             self.card_number,
-        )
+        ]
+        if self.redis_url:
+            items.append(self.redis_url)
+        return tuple(items)

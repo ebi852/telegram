@@ -8,13 +8,14 @@ import logging
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.fsm.storage.base import BaseStorage
 from aiogram.types import BotCommand, ErrorEvent
 
 from bot.config import Settings
 from bot.core.logging_setup import configure_logging
 from bot.db.seed import seed_initial_data
 from bot.services.container import ServiceContainer
+from bot.telegram.fsm_storage import build_fsm_storage
 from bot.telegram.handlers import register_routers
 from bot.telegram.middlewares.auth_ban import AuthAndBanMiddleware
 from bot.telegram.middlewares.forced_join import ForcedJoinMiddleware
@@ -23,9 +24,14 @@ from bot.telegram.middlewares.rate_limit import RateLimitMiddleware
 logger = logging.getLogger(__name__)
 
 
-def build_dispatcher(services: ServiceContainer) -> Dispatcher:
-    """Create a fully wired Dispatcher with security middlewares and domain routers."""
-    dp = Dispatcher(storage=MemoryStorage())
+def build_dispatcher(
+    services: ServiceContainer,
+    *,
+    storage: BaseStorage | None = None,
+) -> Dispatcher:
+    """Create a fully wired Dispatcher with persistent FSM storage, security middlewares, and routers."""
+    fsm_storage = storage or build_fsm_storage(services.settings, services.db)
+    dp = Dispatcher(storage=fsm_storage)
     dp["services"] = services
 
     auth_mw = AuthAndBanMiddleware(services)
@@ -102,6 +108,7 @@ async def run_bot() -> None:
             logger.warning("Could not register Telegram bot commands: %s", type(cmd_exc).__name__)
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
+        await dp.storage.close()
         await bot.session.close()
         await services.db.dispose()
         logger.info("Bot shut down cleanly.")

@@ -435,3 +435,16 @@ class AdminBinding(Base):
     username_lower: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
     telegram_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, unique=True, index=True)
     bound_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class FSMStateRecord(Base):
+    """Persistent FSM state & session data stored in SQLite/PostgreSQL so restarts never lose user flows."""
+
+    __tablename__ = "fsm_states"
+
+    storage_key: Mapped[str] = mapped_column(String(160), primary_key=True)
+    state: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    data_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
