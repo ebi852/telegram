@@ -39,6 +39,12 @@ async def cb_game_menu(
     dice_cd = await services.minigames.get_cooldown_remaining(
         user_id=db_user.id, game_type=MiniGameType.LUCKY_DICE
     )
+    cash_note = (
+        "ℹ️ <i>نکته: جوایز نقدی کیف پول پس از اولین واریز تاییدشده فعال می‌شوند؛ "
+        "پیش از آن، به‌جای جایزه نقدی «کد تخفیف اختصاصی» دریافت می‌کنید.</i>\n\n"
+        if services.settings.minigame_require_deposit_for_cash
+        else ""
+    )
     text = (
         "🎮 <b>باشگاه مینی‌گیم و جوایز روزانه</b>\n\n"
         f"💳 موجودی فعلی شما: <b>{format_toman(int(fresh.balance))}</b>\n\n"
@@ -47,6 +53,7 @@ async def cb_game_menu(
         f"🎲 <b>تاس شانس روزانه:</b> {_format_cooldown(dice_cd)}\n"
         f"• عدد ۶: جایزه <b>{format_toman(services.settings.dice_win_reward_toman)}</b> نقدی کیف پول\n"
         "• عدد ۵: کد تخفیف اختصاصی <b>۱۰٪</b>\n\n"
+        f"{cash_note}"
         "یکی از بازی‌ها را انتخاب کنید:"
     )
     await callback.answer()

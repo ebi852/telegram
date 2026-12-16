@@ -48,6 +48,20 @@ class ForcedJoinMiddleware(BaseMiddleware):
         if result.is_member:
             return await handler(event, data)
 
+        # Preserve referral deep-link (/start ref_<id>) even when user is stopped by forced join
+        msg_text = getattr(event, "text", None) if isinstance(event, Message) else None
+        if isinstance(msg_text, str):
+            parts = msg_text.strip().split(maxsplit=1)
+            if len(parts) == 2 and parts[0].lower().split("@", 1)[0] == "/start":
+                arg = parts[1].strip()
+                if arg.startswith("ref_"):
+                    raw_ref = arg[4:].strip()
+                    if raw_ref.isascii() and raw_ref.isdigit():
+                        await self.services.referrals.bind_referrer(
+                            user_id=tg_user.id,
+                            referrer_id=int(raw_ref),
+                        )
+
         prompt_text = (
             "📢 <b>عضویت اجباری در کانال</b>\n\n"
             "برای استفاده از امکانات ربات، ابتدا در کانال(های) زیر عضو شوید و سپس دکمه «عضو شدم» را بزنید:"

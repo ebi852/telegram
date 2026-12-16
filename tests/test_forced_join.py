@@ -129,3 +129,55 @@ async def test_forced_join_middleware_blocks_unjoined_and_allows_after_join(
     result_ok = await mw(next_handler, fake_cb, {"bot": bot, "is_admin": False})
     assert result_ok == "HANDLER_RAN"
     next_handler.assert_awaited_once()
+
+
+async def test_forced_join_preserves_referral_deep_link_and_minigame_notice(
+    services: ServiceContainer,
+    seeded_users: dict[str, int],
+) -> None:
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+
+    from bot.telegram.handlers import minigame as minigame_handlers
+
+    admin = seeded_users["admin"]
+    referrer = seeded_users["user_a"]
+    newcomer = seeded_users["user_b"]
+
+    await services.channels.add_channel(
+        admin_id=admin,
+        chat_id="-1008899001122",
+        title="کانال رسمی",
+        invite_link="https://t.me/+2D2_nHdwDsZhYTNk",
+    )
+
+    bot = FakeBot()
+    mw = ForcedJoinMiddleware(services)
+    next_handler = AsyncMock(return_value="HANDLER_RAN")
+
+    # Unjoined user clicks referral link /start ref_<referrer> -> blocked by forced join, YET referral is preserved!
+    ref_msg = AsyncMock(spec=Message)
+    ref_msg.from_user = SimpleNamespace(id=newcomer, is_bot=False)
+    ref_msg.text = f"/start ref_{referrer}"
+    ref_msg.answer = AsyncMock()
+
+    res = await mw(next_handler, ref_msg, {"bot": bot, "is_admin": False})
+    assert res is None
+    next_handler.assert_not_awaited()
+    ref_msg.answer.assert_awaited_once()
+
+    refreshed = await services.users.get_user(newcomer)
+    assert refreshed is not None
+    assert refreshed.referred_by == referrer
+
+    # Minigame menu clearly notes first-deposit rule for cash rewards when enabled
+    cb = AsyncMock(spec=CallbackQuery)
+    cb.from_user = SimpleNamespace(id=newcomer)
+    cb.answer = AsyncMock()
+    cb.message = AsyncMock()
+    cb.message.edit_text = AsyncMock()
+    fsm = FSMContext(storage=MemoryStorage(), key=StorageKey(bot_id=1, chat_id=newcomer, user_id=newcomer))
+    await minigame_handlers.cb_game_menu(cb, fsm, services, refreshed)
+    menu_text = cb.message.edit_text.call_args.args[0]
+    assert "اولین واریز تاییدشده" in menu_text
