@@ -138,7 +138,7 @@ async def cb_claim_trial(
     text = (
         "🎉 <b>اکانت تست رایگان شما آماده است!</b>\n\n"
         f"<pre><code>{escape_html(res.decrypted_config)}</code></pre>\n\n"
-        "پس از تست سرعت، از منوی اصلی می‌توانید پلن کامل VPN یا اشتراک Gemini تهیه کنید."
+        "پس از تست سرعت، از منوی اصلی می‌توانید پلن کامل VPN یا اکانت‌های پرمیوم تهیه کنید."
     )
     if callback.message:
         await callback.message.answer(text, reply_markup=back_home_keyboard())
