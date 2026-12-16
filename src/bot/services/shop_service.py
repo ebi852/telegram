@@ -254,18 +254,25 @@ class ShopService:
             return product
 
     async def seed_default_premium_pack(self, *, admin_id: int) -> int:
-        """Admin-only idempotent helper to add ChatGPT Plus, Canva Pro, Muse Pro, and Grok if missing."""
+        """Admin-only idempotent helper to add Gemini Pro, ChatGPT Plus, Canva Pro, Muse, and Grok if missing."""
         if not self.settings.is_admin(admin_id):
             raise AuthorizationError()
 
         async with self.db.write_transaction() as session:
-            existing_titles = set(
+            existing_products = list(
                 (
                     await session.scalars(
-                        select(Product.title).where(Product.category == ProductCategory.PREMIUM.value)
+                        select(Product).where(Product.category == ProductCategory.PREMIUM.value)
                     )
                 ).all()
             )
+            # Cleanly normalize legacy "Muse Pro" title to plain "Muse"
+            for prod in existing_products:
+                if prod.title == "اشتراک Muse Pro (یک‌ماهه — روی ایمیل شما)":
+                    prod.title = "اشتراک Muse (یک‌ماهه — روی ایمیل شما)"
+                    prod.updated_at = utcnow()
+
+            existing_titles = {prod.title for prod in existing_products}
             added = 0
             for item in DEFAULT_PREMIUM_PACK:
                 title = str(item["title"])
@@ -296,6 +303,44 @@ class ShopService:
                 details={"added_count": added},
             )
             return added
+
+    async def adjust_manual_stock(
+        self,
+        *,
+        admin_id: int,
+        product_id: int,
+        delta: int,
+    ) -> Product:
+        """Atomically increment or decrement a product's numeric manual_stock count (admin-only)."""
+        if not self.settings.is_admin(admin_id):
+            raise AuthorizationError()
+        if product_id <= 0:
+            raise NotFoundError("❌ محصول یافت نشد.")
+        if isinstance(delta, bool) or not isinstance(delta, int) or delta == 0:
+            raise ValidationError("❌ مقدار تغییر موجودی عددی نامعتبر است.")
+
+        async with self.db.write_transaction() as session:
+            prod_stmt = select(Product).where(Product.id == product_id)
+            if not self.db.is_sqlite:
+                prod_stmt = prod_stmt.with_for_update()
+            product = await session.scalar(prod_stmt)
+            if product is None:
+                raise NotFoundError("❌ محصول یافت نشد.")
+
+            current = int(product.manual_stock) if product.manual_stock is not None else 0
+            new_val = max(0, min(1_000_000, current + delta))
+            product.manual_stock = new_val
+            product.updated_at = utcnow()
+
+            await record_audit(
+                session,
+                actor_id=admin_id,
+                action="PRODUCT_MANUAL_STOCK_ADJUSTED",
+                target_type="product",
+                target_id=product.id,
+                details={"before": current, "delta": delta, "after": new_val},
+            )
+            return product
 
     async def get_product(self, product_id: int) -> ProductWithStock:
         """Fetch a single product along with its available encrypted stock count."""

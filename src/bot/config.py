@@ -66,6 +66,7 @@ class Settings(BaseSettings):
     max_receipt_file_size_bytes: int = Field(default=5 * 1024 * 1024, ge=65_536, le=20 * 1024 * 1024)
 
     forced_channels_json: str = "[]"
+    default_forced_channel_invite_link: str = "https://t.me/+2D2_nHdwDsZhYTNk"
     forced_join_fail_closed: bool = True
     forced_join_cache_ttl_seconds: int = Field(default=45, ge=5, le=300)
 
@@ -159,6 +160,14 @@ class Settings(BaseSettings):
                 "DATABASE_URL must use an allowed async driver: sqlite+aiosqlite:// or postgresql+asyncpg://"
             )
         return cleaned
+
+    @field_validator("default_forced_channel_invite_link")
+    @classmethod
+    def _validate_default_forced_invite_link(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            return ""
+        return validate_invite_link(cleaned)
 
     @field_validator("bot_token")
     @classmethod

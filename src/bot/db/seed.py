@@ -10,13 +10,22 @@ from bot.db.models import DeliveryMode, ForcedChannel, Product, ProductCategory
 
 DEFAULT_PREMIUM_PACK: tuple[dict[str, object], ...] = (
     {
+        "title": "اشتراک Gemini Pro (یک‌ماهه — روی ایمیل شما)",
+        "description": "فعالسازی اختصاصی اشتراک جمنای پرو (Gemini Pro) روی ایمیل شخصی شما با پشتیبانی کامل",
+        "price_toman": 390_000,
+        "duration_days": 30,
+        "manual_stock": 15,
+        "delivery_mode": DeliveryMode.MANUAL.value,
+        "sort_order": 10,
+    },
+    {
         "title": "اشتراک ChatGPT Plus (یک‌ماهه — روی ایمیل شما)",
         "description": "فعالسازی قانونی و اختصاصی چت جی‌پی‌تی پلاس روی ایمیل شخصی شما با پشتیبانی کامل",
         "price_toman": 490_000,
         "duration_days": 30,
         "manual_stock": 15,
         "delivery_mode": DeliveryMode.MANUAL.value,
-        "sort_order": 10,
+        "sort_order": 20,
     },
     {
         "title": "اشتراک Canva Pro (یک‌ماهه — روی ایمیل شما)",
@@ -25,16 +34,16 @@ DEFAULT_PREMIUM_PACK: tuple[dict[str, object], ...] = (
         "duration_days": 30,
         "manual_stock": 25,
         "delivery_mode": DeliveryMode.MANUAL.value,
-        "sort_order": 20,
+        "sort_order": 30,
     },
     {
-        "title": "اشتراک Muse Pro (یک‌ماهه — روی ایمیل شما)",
+        "title": "اشتراک Muse (یک‌ماهه — روی ایمیل شما)",
         "description": "فعالسازی اختصاصی اشتراک Muse روی ایمیل شخصی شما با تحویل سریع توسط ادمین",
         "price_toman": 320_000,
         "duration_days": 30,
         "manual_stock": 10,
         "delivery_mode": DeliveryMode.MANUAL.value,
-        "sort_order": 30,
+        "sort_order": 40,
     },
     {
         "title": "اشتراک Grok / SuperGrok (یک‌ماهه — روی ایمیل شما)",
@@ -43,7 +52,7 @@ DEFAULT_PREMIUM_PACK: tuple[dict[str, object], ...] = (
         "duration_days": 30,
         "manual_stock": 10,
         "delivery_mode": DeliveryMode.MANUAL.value,
-        "sort_order": 40,
+        "sort_order": 50,
     },
 )
 

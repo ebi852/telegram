@@ -97,6 +97,8 @@ async def test_native_colored_buttons_across_keyboards(
     adm_kb = admin_menu_keyboard()
     assert _extract_styles(adm_kb) == VALID_STYLES
     assert any("پرمیوم" in t for t in _extract_texts(adm_kb))
+    assert any("موجودی عددی محصولات" in t for t in _extract_texts(adm_kb))
+    assert any("manual_stock_menu" in cb for cb in _extract_callbacks(adm_kb))
 
     prod = await services.shop.create_product(
         admin_id=admin,
@@ -128,12 +130,16 @@ async def test_native_colored_buttons_across_keyboards(
 
     cat_kb = admin_category_products_keyboard(items, category=ProductCategory.PREMIUM)
     assert {"primary", "success"}.issubset(_extract_styles(cat_kb))
-    assert any("ChatGPT" in t and "Canva" in t and "Muse" in t and "Grok" in t for t in _extract_texts(cat_kb))
+    assert any(
+        "Gemini Pro" in t and "ChatGPT" in t and "Canva" in t and "Muse" in t and "Grok" in t
+        for t in _extract_texts(cat_kb)
+    )
 
     prod_kb = admin_product_manage_keyboard(items[0])
     assert _extract_styles(prod_kb) == VALID_STYLES
     prod_cbs = _extract_callbacks(prod_kb)
     assert any("manual_stock" in cb for cb in prod_cbs)
+    assert any("quick_stock" in cb for cb in prod_cbs)
     assert any("avail_timer" in cb for cb in prod_cbs)
     assert any("sale_timer" in cb for cb in prod_cbs)
 
@@ -163,9 +169,11 @@ async def test_premium_pack_seeding_and_legacy_gemini_sqlite_migration(tmp_path:
         category=ProductCategory.PREMIUM, active_only=False
     )
     titles = " | ".join(i.product.title for i in premium_items)
-    assert len(premium_items) == 4
-    for brand in ("ChatGPT", "Canva", "Muse", "Grok"):
+    assert len(premium_items) == 5
+    for brand in ("Gemini Pro", "ChatGPT", "Canva", "Muse", "Grok"):
         assert brand in titles
+    assert "Muse Pro" not in titles
+    assert "اشتراک Muse (" in titles
     assert all(i.product.manual_stock is not None and i.product.manual_stock > 0 for i in premium_items)
     assert all(i.product.delivery_mode == DeliveryMode.MANUAL.value for i in premium_items)
 
@@ -505,18 +513,52 @@ async def test_admin_handlers_manual_stock_timers_seed_pack_rbac_and_gui_html(
     await admin_handlers.cb_seed_premium_pack(cb_seed, services, admin_obj, True)
 
     premium_items = await services.shop.list_products(category=ProductCategory.PREMIUM, active_only=False)
-    assert len(premium_items) == 4
+    assert len(premium_items) == 5
     target = premium_items[0].product
 
-    # 2. RBAC blocks non-admin from editing manual_stock or timers
+    # 2. RBAC blocks non-admin from editing manual_stock, adjust_manual_stock, or timers
     with pytest.raises(AuthorizationError):
         await services.shop.update_product(admin_id=attacker, product_id=target.id, manual_stock=999)
+    with pytest.raises(AuthorizationError):
+        await services.shop.adjust_manual_stock(admin_id=attacker, product_id=target.id, delta=5)
     with pytest.raises(AuthorizationError):
         await services.shop.update_product(
             admin_id=attacker,
             product_id=target.id,
             available_until=utcnow() + timedelta(hours=5),
         )
+
+    # 2b. Admin top-level numeric stock menu & 1-tap quick_stock (+/- buttons)
+    cb_mstock = AsyncMock(spec=CallbackQuery)
+    cb_mstock.from_user = SimpleNamespace(id=admin)
+    cb_mstock.answer = AsyncMock()
+    cb_mstock.message = AsyncMock()
+    cb_mstock.message.edit_text = AsyncMock()
+    await admin_handlers.cb_manual_stock_menu(cb_mstock, _make_fsm(MemoryStorage(), admin), services, True)
+    assert "مدیریت سریع تعداد موجودی" in cb_mstock.message.edit_text.call_args.args[0]
+
+    cb_quick = AsyncMock(spec=CallbackQuery)
+    cb_quick.from_user = SimpleNamespace(id=admin)
+    cb_quick.answer = AsyncMock()
+    cb_quick.message = AsyncMock()
+    cb_quick.message.edit_text = AsyncMock()
+    before_q = (await services.shop.get_product(target.id)).product.manual_stock or 0
+    await admin_handlers.cb_quick_manual_stock(
+        cb_quick,
+        AdminCB(action="quick_stock", target_id=target.id, extra="+5"),
+        services,
+        admin_obj,
+        True,
+    )
+    assert (await services.shop.get_product(target.id)).product.manual_stock == before_q + 5
+    await admin_handlers.cb_quick_manual_stock(
+        cb_quick,
+        AdminCB(action="quick_stock", target_id=target.id, extra="-1"),
+        services,
+        admin_obj,
+        True,
+    )
+    assert (await services.shop.get_product(target.id)).product.manual_stock == before_q + 4
 
     # 3. Admin updates manual_stock, avail_timer, and sale_timer via FSM handlers
     storage = MemoryStorage()
@@ -542,6 +584,12 @@ async def test_admin_handlers_manual_stock_timers_seed_pack_rbac_and_gui_html(
         await admin_handlers.msg_edit_product_value(msg, fsm, services, admin_obj, True)
 
     await _run_edit("manual_stock", "33")
+    assert (await services.shop.get_product(target.id)).product.manual_stock == 33
+
+    # Relative +7 / -4 adjustments via text input
+    await _run_edit("manual_stock", "+7")
+    assert (await services.shop.get_product(target.id)).product.manual_stock == 40
+    await _run_edit("manual_stock", "-7")
     assert (await services.shop.get_product(target.id)).product.manual_stock == 33
 
     await _run_edit("avail_timer", "48")
@@ -572,3 +620,74 @@ async def test_admin_handlers_manual_stock_timers_seed_pack_rbac_and_gui_html(
     html_str = gui_report.content_bytes.decode("utf-8")
     assert 'value="PREMIUM"' in html_str
     assert "اکانت‌های پرمیوم" in html_str
+
+
+@pytest.mark.asyncio
+async def test_private_forced_channel_auto_bind_and_forward_binding(
+    services: ServiceContainer,
+    seeded_users: dict[str, int],
+) -> None:
+    admin = seeded_users["admin"]
+    attacker = seeded_users["user_a"]
+    admin_obj = await services.users.get_user(admin)
+    assert admin_obj is not None
+    assert services.settings.default_forced_channel_invite_link == "https://t.me/+2D2_nHdwDsZhYTNk"
+
+    bot = AsyncMock()
+    bot.get_me = AsyncMock(return_value=SimpleNamespace(id=777000))
+    bot.send_message = AsyncMock()
+
+    # 1. Attacker promoting bot in a random channel MUST be ignored & blocked!
+    attacker_event = SimpleNamespace(
+        chat=SimpleNamespace(id=-1001112223334, type="channel", title="Evil Channel", username=None),
+        new_chat_member=SimpleNamespace(status="administrator"),
+        from_user=SimpleNamespace(id=attacker, username="user_a"),
+    )
+    await admin_handlers.on_bot_promoted_in_channel(attacker_event, bot, services)
+    assert await services.channels.list_active_channels() == []
+
+    # 2. Superuser promoting bot in their private channel auto-binds with https://t.me/+2D2_nHdwDsZhYTNk
+    admin_event = SimpleNamespace(
+        chat=SimpleNamespace(id=-1009988776655, type="channel", title="کانال اصلی فروشگاه", username=None),
+        new_chat_member=SimpleNamespace(status="administrator"),
+        from_user=SimpleNamespace(id=admin, username="admin1"),
+    )
+    await admin_handlers.on_bot_promoted_in_channel(admin_event, bot, services)
+    active = await services.channels.list_active_channels()
+    assert len(active) == 1
+    assert active[0].chat_id == "-1009988776655"
+    assert active[0].invite_link == "https://t.me/+2D2_nHdwDsZhYTNk"
+    assert bot.send_message.called
+
+    # 3. 1-step forward binding inside /admin verifies bot admin status first!
+    storage = MemoryStorage()
+    fsm = _make_fsm(storage, admin)
+
+    # 3a. Forward when bot is NOT admin -> rejected cleanly
+    bot.get_chat_member = AsyncMock(return_value=SimpleNamespace(status="left"))
+    fwd_not_admin = AsyncMock(spec=Message)
+    fwd_not_admin.from_user = SimpleNamespace(id=admin)
+    fwd_not_admin.text = None
+    fwd_not_admin.forward_origin = SimpleNamespace(
+        type="channel",
+        chat=SimpleNamespace(id=-1007766554433, type="channel", title="کانال دوم", username=None),
+    )
+    fwd_not_admin.answer = AsyncMock()
+    await admin_handlers.msg_add_channel_data(fwd_not_admin, fsm, services, admin_obj, True, bot=bot)
+    assert "ادمین" in fwd_not_admin.answer.call_args.args[0]
+    assert len(await services.channels.list_active_channels()) == 1
+
+    # 3b. Forward when bot IS admin -> registers automatically with default private invite link!
+    bot.get_chat_member = AsyncMock(return_value=SimpleNamespace(status="administrator"))
+    fwd_ok = AsyncMock(spec=Message)
+    fwd_ok.from_user = SimpleNamespace(id=admin)
+    fwd_ok.text = None
+    fwd_ok.forward_origin = SimpleNamespace(
+        type="channel",
+        chat=SimpleNamespace(id=-1007766554433, type="channel", title="کانال دوم", username=None),
+    )
+    fwd_ok.answer = AsyncMock()
+    await admin_handlers.msg_add_channel_data(fwd_ok, fsm, services, admin_obj, True, bot=bot)
+    active_after = await services.channels.list_active_channels()
+    assert len(active_after) == 2
+    assert any(c.chat_id == "-1007766554433" and c.invite_link == "https://t.me/+2D2_nHdwDsZhYTNk" for c in active_after)

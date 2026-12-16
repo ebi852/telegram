@@ -121,7 +121,7 @@ async def cb_category_catalog(
         if category == ProductCategory.VPN
         else (
             "✨ <b>فروشگاه اکانت‌های پرمیوم</b>\n"
-            "شامل <b>ChatGPT Plus، Canva Pro، Muse Pro، Grok</b> و سرویس‌های ویژه\n"
+            "شامل <b>Gemini Pro، ChatGPT Plus، Canva Pro، Muse، Grok</b> و سرویس‌های ویژه\n"
             "یک اکانت را برای مشاهده جزئیات، ظرفیت و تایمر تخفیف انتخاب کنید:"
         )
     )

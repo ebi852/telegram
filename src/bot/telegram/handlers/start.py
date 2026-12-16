@@ -35,7 +35,7 @@ def _home_text(user: User) -> str:
         gender_badge = " 👧"
     return (
         f"👋 سلام <b>{escape_html(shown_name)}</b>{gender_badge} خوش آمدید!\n\n"
-        f"🛡️ فروشگاه خودکار <b>VPN</b> و <b>اکانت‌های پرمیوم (ChatGPT، Canva، Muse، Grok)</b>\n"
+        f"🛡️ فروشگاه خودکار <b>VPN</b> و <b>اکانت‌های پرمیوم (Gemini Pro، ChatGPT، Canva، Muse، Grok)</b>\n"
         f"💳 موجودی فعلی کیف پول شما: <b>{format_toman(int(user.balance))}</b>\n\n"
         f"از منوی زیر بخش مورد نظر خود را انتخاب کنید:"
     )
@@ -419,7 +419,7 @@ async def cb_support(
         "📞 <b>راهنما و پشتیبانی</b>\n\n"
         "۱) ابتدا از بخش <b>کیف پول و واریز</b>، حساب خود را از طریق کارت‌به‌کارت شارژ کنید.\n"
         "۲) پس از تایید فیش توسط ادمین، موجودی کیف پول شما بلافاصله افزایش می‌یابد.\n"
-        "۳) سپس پلن VPN یا اکانت پرمیوم (ChatGPT، Canva، Muse، Grok و ...) مورد نظر را خریداری کنید.\n"
+        "۳) سپس پلن VPN یا اکانت پرمیوم (Gemini Pro، ChatGPT، Canva، Muse، Grok و ...) مورد نظر را خریداری کنید.\n"
         "۴) روزانه در بخش <b>مینی‌گیم</b> می‌توانید برنده اعتبار رایگان یا کد تخفیف شوید.\n\n"
         f"💬 ارتباط با پشتیبانی: {support_handle}"
     )

@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 def build_dispatcher(services: ServiceContainer) -> Dispatcher:
     """Create a fully wired Dispatcher with security middlewares and domain routers."""
     dp = Dispatcher(storage=MemoryStorage())
+    dp["services"] = services
 
     auth_mw = AuthAndBanMiddleware(services)
     rate_mw = RateLimitMiddleware(services)

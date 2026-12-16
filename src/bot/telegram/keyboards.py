@@ -941,46 +941,53 @@ def admin_menu_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
-                    text="➕ شارژ انبار (کانفیگ/اکانت)",
-                    callback_data=AdminCB(action="stock_products").pack(),
+                    text="🔢 موجودی عددی محصولات",
+                    callback_data=AdminCB(action="manual_stock_menu").pack(),
                     style="success",
                 ),
+                InlineKeyboardButton(
+                    text="➕ شارژ انبار (کانفیگ/لینک)",
+                    callback_data=AdminCB(action="stock_products").pack(),
+                    style="primary",
+                ),
+            ],
+            [
                 InlineKeyboardButton(
                     text="📢 کانال‌های جوین اجباری",
                     callback_data=AdminCB(action="channels").pack(),
                     style="primary",
                 ),
-            ],
-            [
                 InlineKeyboardButton(
                     text="🎟️ ساخت کد تخفیف",
                     callback_data=AdminCB(action="create_coupon").pack(),
                     style="success",
                 ),
+            ],
+            [
                 InlineKeyboardButton(
                     text="💰 تغییر موجودی کاربر",
                     callback_data=AdminCB(action="adjust_balance").pack(),
                     style="primary",
                 ),
-            ],
-            [
                 InlineKeyboardButton(
                     text="🚫 بن / رفع بن کاربر",
                     callback_data=AdminCB(action="ban_user").pack(),
                     style="danger",
                 ),
+            ],
+            [
                 InlineKeyboardButton(
                     text="📊 آمار سیستم",
                     callback_data=AdminCB(action="stats").pack(),
                     style="primary",
                 ),
-            ],
-            [
                 InlineKeyboardButton(
                     text="🛡️ گزارش امنیتی (Audit Log)",
                     callback_data=AdminCB(action="audit").pack(),
                     style="danger",
                 ),
+            ],
+            [
                 InlineKeyboardButton(
                     text="🏠 منوی اصلی",
                     callback_data=NavCB(action="home").pack(),
@@ -1013,7 +1020,7 @@ def admin_category_products_keyboard(
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="⚡ افزودن سریع پک ChatGPT / Canva / Muse / Grok",
+                    text="⚡ افزودن پک Gemini Pro / ChatGPT / Canva / Muse / Grok",
                     callback_data=AdminCB(action="seed_premium_pack").pack(),
                     style="primary",
                 )
@@ -1110,6 +1117,25 @@ def admin_product_manage_keyboard(item: ProductWithStock) -> InlineKeyboardMarku
                 callback_data=AdminCB(action="edit_prod", target_id=p.id, extra="manual_stock").pack(),
                 style="success",
             )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="➖ ۱ عدد",
+                callback_data=AdminCB(action="quick_stock", target_id=p.id, extra="-1").pack(),
+                style="danger",
+            ),
+            InlineKeyboardButton(
+                text="➕ ۱ عدد",
+                callback_data=AdminCB(action="quick_stock", target_id=p.id, extra="+1").pack(),
+                style="success",
+            ),
+            InlineKeyboardButton(
+                text="➕ ۵ عدد",
+                callback_data=AdminCB(action="quick_stock", target_id=p.id, extra="+5").pack(),
+                style="primary",
+            ),
         ]
     )
     rows.append(
@@ -1268,6 +1294,34 @@ def admin_stock_products_keyboard(items: list[ProductWithStock]) -> InlineKeyboa
         [
             InlineKeyboardButton(
                 text="🔙 پنل ادمین",
+                callback_data=AdminCB(action="menu").pack(),
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_manual_stock_products_keyboard(items: list[ProductWithStock]) -> InlineKeyboardMarkup:
+    rows = []
+    for i in items:
+        p = i.product
+        count_txt = f"{p.manual_stock} عدد" if p.manual_stock is not None else "نامحدود"
+        is_zero = p.manual_stock is not None and int(p.manual_stock) == 0
+        icon = "🔴" if is_zero else "🔢"
+        label = f"{icon} {p.title[:32]} | تعداد: {count_txt}"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=label[:64],
+                    callback_data=AdminCB(action="edit_prod", target_id=p.id, extra="manual_stock").pack(),
+                    style="danger" if is_zero else "success",
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="🔙 پنل مدیریت",
                 callback_data=AdminCB(action="menu").pack(),
             )
         ]

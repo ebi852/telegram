@@ -8,9 +8,9 @@ from datetime import timedelta
 from aiogram import Bot, F, Router
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
-from aiogram.types import BufferedInputFile, CallbackQuery, Message
+from aiogram.types import BufferedInputFile, CallbackQuery, ChatMemberUpdated, Message
 
-from bot.core.exceptions import BotError
+from bot.core.exceptions import BotError, DuplicateSubmissionError
 from bot.core.validators import (
     escape_html,
     format_remaining_timer,
@@ -46,6 +46,7 @@ from bot.telegram.keyboards import (
     admin_csv_menu_keyboard,
     admin_delivery_mode_keyboard,
     admin_deposit_review_keyboard,
+    admin_manual_stock_products_keyboard,
     admin_menu_keyboard,
     admin_order_action_keyboard,
     admin_product_manage_keyboard,
@@ -598,8 +599,8 @@ async def cb_manage_category_products(
         "برای ویرایش قیمت، حجم، مدت، تایمر، ظرفیت عددی یا افزودن کانفیگ روی هر سرویس بزنید، یا سرویس جدید بسازید:"
         if category == ProductCategory.VPN
         else (
-            "✨ <b>مدیریت اکانت‌های پرمیوم (ChatGPT، Canva، Muse، Grok و ...)</b>\n\n"
-            "برای افزودن اکانت جدید، تنظیم ظرفیت عددی ایمیلی، تایمر موجودی و تخفیف تایمردار از گزینه‌های زیر استفاده کنید:"
+            "✨ <b>مدیریت اکانت‌های پرمیوم (Gemini Pro، ChatGPT، Canva، Muse، Grok و ...)</b>\n\n"
+            "برای افزودن اکانت جدید، تنظیم تعداد موجودی ایمیلی، تایمر موجودی و تخفیف تایمردار از گزینه‌های زیر استفاده کنید:"
         )
     )
     await _safe_edit_or_send(
@@ -625,16 +626,68 @@ async def cb_seed_premium_pack(
         return
     items = await services.shop.list_products(category=ProductCategory.PREMIUM, active_only=False)
     alert_msg = (
-        f"✅ {added} اکانت پرمیوم (ChatGPT / Canva / Muse / Grok) اضافه شد!"
+        f"✅ {added} اکانت پرمیوم (Gemini Pro / ChatGPT / Canva / Muse / Grok) اضافه شد!"
         if added > 0
-        else "ℹ️ تمام اکانت‌های پک پرمیوم (ChatGPT، Canva، Muse، Grok) از قبل ثبت شده‌اند."
+        else "ℹ️ تمام ۵ اکانت پک پرمیوم (Gemini Pro، ChatGPT، Canva، Muse، Grok) از قبل ثبت شده‌اند."
     )
     await callback.answer(alert_msg, show_alert=True)
     await _safe_edit_or_send(
         callback,
-        "✨ <b>مدیریت اکانت‌های پرمیوم (ChatGPT، Canva، Muse، Grok و ...)</b>\n\n"
-        "برای ویرایش قیمت، ظرفیت عددی ایمیلی، تایمر موجودی یا تخفیف تایمردار روی هر اکانت بزنید:",
+        "✨ <b>مدیریت اکانت‌های پرمیوم (Gemini Pro، ChatGPT، Canva، Muse، Grok و ...)</b>\n\n"
+        "برای ویرایش قیمت، تعداد موجودی ایمیلی، تایمر موجودی یا تخفیف تایمردار روی هر اکانت بزنید:",
         reply_markup=admin_category_products_keyboard(items, category=ProductCategory.PREMIUM),
+    )
+
+
+@router.callback_query(AdminCB.filter(F.action == "manual_stock_menu"))
+async def cb_manual_stock_menu(
+    callback: CallbackQuery,
+    state: FSMContext,
+    services: ServiceContainer,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_cb(callback, services, is_admin):
+        return
+    await state.clear()
+    items = await services.shop.list_products(active_only=False)
+    await callback.answer()
+    text = (
+        "🔢 <b>مدیریت سریع تعداد موجودی محصولات (اکانت‌های ایمیلی و دستی)</b>\n\n"
+        "روی هر محصول بزنید تا تعداد موجودی آن را به‌صورت عددی تنظیم کنید (مثلاً <code>15</code>، <code>+5</code>، <code>-2</code>، <code>0</code> برای ناموجود یا <code>نامحدود</code>):"
+    )
+    await _safe_edit_or_send(
+        callback,
+        text,
+        reply_markup=admin_manual_stock_products_keyboard(items),
+    )
+
+
+@router.callback_query(AdminCB.filter(F.action == "quick_stock"))
+async def cb_quick_manual_stock(
+    callback: CallbackQuery,
+    callback_data: AdminCB,
+    services: ServiceContainer,
+    db_user: User,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_cb(callback, services, is_admin):
+        return
+    try:
+        delta = parse_signed_int(callback_data.extra, min_value=-1000, max_value=1000, field_name="تغییر تعداد")
+        updated = await services.shop.adjust_manual_stock(
+            admin_id=db_user.id,
+            product_id=callback_data.target_id,
+            delta=delta,
+        )
+        item = await services.shop.get_product(callback_data.target_id)
+    except BotError as exc:
+        await callback.answer(exc.user_message[:200], show_alert=True)
+        return
+    await callback.answer(f"✅ تعداد موجودی به {updated.manual_stock} عدد تغییر یافت.")
+    await _safe_edit_or_send(
+        callback,
+        _render_product_card(item),
+        reply_markup=admin_product_manage_keyboard(item),
     )
 
 
@@ -781,9 +834,10 @@ async def cb_edit_product_field_start(
         "days": "⏱️ مدت اعتبار جدید را به <b>روز</b> وارد کنید (یا <code>0</code> برای نامحدود):",
         "gb": "📶 حجم ترافیک جدید را به <b>گیگابایت</b> وارد کنید (یا <code>0</code> برای نامحدود):",
         "manual_stock": (
-            "🔢 <b>تنظیم ظرفیت عددی (برای اکانت‌های فعالسازی روی ایمیل)</b>\n\n"
-            "• یک عدد وارد کنید (مثلاً <code>15</code> برای ۱۵ ظرفیت، یا <code>0</code> برای ناموجود کردن).\n"
-            "• برای حالت نامحدود، کلمه <code>نامحدود</code> یا <code>-</code> را ارسال کنید:"
+            "🔢 <b>تنظیم تعداد موجودی محصول (برای اکانت‌های فعالسازی روی ایمیل)</b>\n\n"
+            "• عدد دقیق وارد کنید: مثلاً <code>15</code> (تنظیم روی ۱۵ عدد) یا <code>0</code> (ناموجود).\n"
+            "• افزایش یا کاهش سریع: مثلاً <code>+5</code> (۵ تا اضافه کن) یا <code>-2</code> (۲ تا کم کن).\n"
+            "• حالت نامحدود: کلمه <code>نامحدود</code> یا <code>-</code> را ارسال کنید:"
         ),
         "avail_timer": (
             "⏳ <b>تنظیم تایمر موجود بودن محصول</b>\n\n"
@@ -848,14 +902,25 @@ async def msg_edit_product_value(
             )
         elif field == "manual_stock":
             if raw.lower() in {"-", "none", "unlimited", "نامحدود"}:
-                cap_val = None
+                await services.shop.update_product(
+                    admin_id=db_user.id,
+                    product_id=product_id,
+                    manual_stock=None,
+                )
+            elif raw.startswith(("+", "-")) and len(raw) > 1:
+                delta = parse_signed_int(raw, min_value=-1_000_000, max_value=1_000_000, field_name="تغییر تعداد موجودی")
+                await services.shop.adjust_manual_stock(
+                    admin_id=db_user.id,
+                    product_id=product_id,
+                    delta=delta,
+                )
             else:
-                cap_val = parse_non_negative_int(raw, max_value=1_000_000, field_name="ظرفیت عددی دستی")
-            await services.shop.update_product(
-                admin_id=db_user.id,
-                product_id=product_id,
-                manual_stock=cap_val,
-            )
+                cap_val = parse_non_negative_int(raw, max_value=1_000_000, field_name="تعداد موجودی")
+                await services.shop.update_product(
+                    admin_id=db_user.id,
+                    product_id=product_id,
+                    manual_stock=cap_val,
+                )
         elif field == "avail_timer":
             hours = parse_non_negative_int(raw, max_value=8760, field_name="مدت موجودی (ساعت)")
             await services.shop.update_product(
@@ -937,7 +1002,7 @@ async def cb_wizard_start(
     example = (
         "مثلاً: VPN یک‌ماهه — ۵۰ گیگابایت آلمان"
         if category == ProductCategory.VPN
-        else "مثلاً: اشتراک ChatGPT Plus / Canva Pro / Muse / Grok یک‌ماهه"
+        else "مثلاً: اشتراک Gemini Pro / ChatGPT Plus / Canva Pro / Muse / Grok یک‌ماهه"
     )
     if callback.message:
         await callback.message.answer(
@@ -1305,6 +1370,92 @@ async def msg_new_product_data(
 # -------------------- Forced Join Channel Management --------------------
 
 
+def _extract_forwarded_channel(message: Message):
+    """Extract forwarded channel chat object from aiogram v3 forward_origin or legacy forward_from_chat."""
+    origin = getattr(message, "forward_origin", None)
+    if origin is not None and getattr(origin, "type", None) == "channel":
+        chat = getattr(origin, "chat", None)
+        if chat is not None and getattr(chat, "id", None) is not None:
+            return chat
+    legacy_chat = getattr(message, "forward_from_chat", None)
+    if legacy_chat is not None and getattr(legacy_chat, "type", None) == "channel":
+        return legacy_chat
+    return None
+
+
+@router.my_chat_member()
+async def on_bot_promoted_in_channel(
+    event: ChatMemberUpdated,
+    bot: Bot,
+    services: ServiceContainer,
+) -> None:
+    """Auto-bind a private/public forced-join channel when an authorized superuser promotes the bot to admin."""
+    if getattr(event.chat, "type", None) != "channel":
+        return
+    new_status = str(getattr(event.new_chat_member, "status", "")).lower()
+    if new_status != "administrator":
+        return
+
+    actor = event.from_user
+    if actor is None:
+        return
+    is_superuser = await services.admin_auth.resolve_and_pin_superuser(
+        user_id=actor.id,
+        username=actor.username,
+    )
+    if not is_superuser:
+        try:
+            await services.audit.log_security_event(
+                actor_id=actor.id,
+                action="UNAUTHORIZED_CHANNEL_BIND_ATTEMPT",
+                target_type="channel",
+                target_id=str(event.chat.id),
+                details={"title": str(getattr(event.chat, "title", ""))[:64]},
+            )
+        except Exception:
+            logger.warning("Failed to audit unauthorized channel bind attempt by actor=%s", actor.id)
+        return
+
+    invite_link = services.settings.default_forced_channel_invite_link
+    if not invite_link:
+        username = getattr(event.chat, "username", None)
+        if username:
+            invite_link = f"https://t.me/{username}"
+        else:
+            try:
+                invite_link = await bot.export_chat_invite_link(event.chat.id)
+            except Exception:
+                return
+
+    title = getattr(event.chat, "title", None) or "کانال رسمی فروشگاه"
+    try:
+        ch = await services.channels.add_channel(
+            admin_id=actor.id,
+            chat_id=str(event.chat.id),
+            title=title,
+            invite_link=invite_link,
+        )
+    except DuplicateSubmissionError:
+        return
+    except BotError as exc:
+        logger.warning("Auto-bind forced channel failed: %s", exc.user_message)
+        return
+
+    try:
+        await bot.send_message(
+            chat_id=actor.id,
+            text=(
+                "✅ <b>کانال جوین اجباری به‌صورت خودکار متصل و فعال شد!</b>\n\n"
+                f"• نام کانال: <b>{escape_html(ch.title)}</b>\n"
+                f"• شناسه عددی: <code>{escape_html(ch.chat_id)}</code>\n"
+                f"• لینک عضویت: {escape_html(ch.invite_link)}\n\n"
+                "از این لحظه تمام کاربران قبل از استفاده از ربات باید عضو این کانال شوند."
+            ),
+        )
+    except Exception as exc:
+        logger.debug("Could not notify superuser %s about auto-bound channel: %s", actor.id, type(exc).__name__)
+
+
 @router.callback_query(AdminCB.filter(F.action == "channels"))
 async def cb_admin_channels(
     callback: CallbackQuery,
@@ -1316,10 +1467,19 @@ async def cb_admin_channels(
         return
     channels = await services.channels.list_all_channels(admin_id=db_user.id)
     await callback.answer()
+    default_link = services.settings.default_forced_channel_invite_link
+    hint = ""
+    if not channels and default_link:
+        hint = (
+            f"\n\n🔗 <b>لینک کانال پیش‌فرض تنظیم‌شده:</b> <code>{escape_html(default_link)}</code>\n"
+            "برای اتصال فوری این کانال خصوصی، ربات را در کانال <b>ادمین</b> کنید (خودکار وصل می‌شود) "
+            "یا دکمه «➕ افزودن کانال اجباری جدید» را زده و <b>یک پیام از کانال فوروارد کنید</b>."
+        )
     text = (
         "📢 <b>مدیریت کانال‌های جوین اجباری</b>\n\n"
         "⚠️ توجه: ربات حتماً باید در کانال‌های زیر <b>ادمین</b> باشد تا بتواند عضویت کاربران را بررسی کند.\n"
         "برای فعال/غیرفعال کردن هر کانال روی نام آن کلیک کنید:"
+        + hint
     )
     if callback.message:
         try:
@@ -1339,12 +1499,21 @@ async def cb_add_channel(
         return
     await state.set_state(AdminStates.waiting_add_channel_data)
     await callback.answer()
+    default_link = services.settings.default_forced_channel_invite_link
+    link_note = (
+        f" (لینک پیش‌فرض <code>{escape_html(default_link)}</code> خودکار روی آن ثبت می‌شود)"
+        if default_link
+        else ""
+    )
     if callback.message:
         await callback.message.answer(
-            "📢 مشخصات کانال جوین اجباری را به فرمت زیر ارسال کنید:\n"
-            "<code>@ChannelUsername یا -100... | نام نمایشی کانال | https://t.me/...</code>\n\n"
+            "📢 <b>افزودن کانال جوین اجباری</b>\n\n"
+            f"<b>روش ۱ (سریع‌ترین برای کانال خصوصی):</b>\n"
+            f"ابتدا ربات را در کانال <b>ادمین</b> کنید و همین الان <b>یک پست از آن کانال را به اینجا فوروارد کنید</b>{link_note}.\n\n"
+            "<b>روش ۲ (دستی):</b>\n"
+            "<code>@ChannelUsername یا -100... | نام نمایشی کانال | https://t.me/...</code>\n"
             "مثال:\n"
-            "<code>@MyVpnChannel | کانال رسمی فروشگاه | https://t.me/MyVpnChannel</code>",
+            "<code>-1001234567890 | کانال رسمی فروشگاه | https://t.me/+2D2_nHdwDsZhYTNk</code>",
             reply_markup=cancel_flow_keyboard(),
         )
 
@@ -1356,13 +1525,81 @@ async def msg_add_channel_data(
     services: ServiceContainer,
     db_user: User,
     is_admin: bool,
+    bot: Bot | None = None,
 ) -> None:
     if not await _ensure_admin_msg(message, services, is_admin):
         return
+
+    fwd_chat = _extract_forwarded_channel(message)
+    if fwd_chat is not None:
+        chat_id_str = str(fwd_chat.id)
+        title = getattr(fwd_chat, "title", None) or "کانال رسمی فروشگاه"
+        # Verify bot is actually admin in this channel before enabling fail-closed join!
+        if bot is not None:
+            try:
+                me = await bot.get_me()
+                bot_member = await bot.get_chat_member(chat_id=fwd_chat.id, user_id=me.id)
+                bot_status = str(getattr(bot_member, "status", "")).lower()
+                if bot_status not in {"administrator", "creator"}:
+                    await message.answer(
+                        "⚠️ ربات هنوز در کانال <b>"
+                        f"{escape_html(title)}</b> (<code>{escape_html(chat_id_str)}</code>) <b>ادمین</b> نیست!\n\n"
+                        "لطفاً ابتدا ربات را در کانال ادمین کنید و سپس دوباره یک پیام فوروارد کنید.",
+                        reply_markup=cancel_flow_keyboard(),
+                    )
+                    return
+            except Exception:
+                await message.answer(
+                    "⚠️ ربات دسترسی بررسی کانال <b>"
+                    f"{escape_html(title)}</b> (<code>{escape_html(chat_id_str)}</code>) را ندارد.\n\n"
+                    "ابتدا ربات را در این کانال <b>ادمین</b> کنید و مجدداً پیام را فوروارد کنید.",
+                    reply_markup=cancel_flow_keyboard(),
+                )
+                return
+
+        invite_link = services.settings.default_forced_channel_invite_link
+        if not invite_link:
+            username = getattr(fwd_chat, "username", None)
+            if username:
+                invite_link = f"https://t.me/{username}"
+            elif bot is not None:
+                try:
+                    invite_link = await bot.export_chat_invite_link(fwd_chat.id)
+                except Exception:
+                    invite_link = ""
+
+        if not invite_link:
+            await message.answer(
+                f"شناسه کانال پیدا شد: <code>{escape_html(chat_id_str)}</code>\n"
+                "لطفاً لینک دعوت را به فرمت زیر ارسال کنید:\n"
+                f"<code>{escape_html(chat_id_str)} | {escape_html(title)} | https://t.me/+...</code>",
+                reply_markup=cancel_flow_keyboard(),
+            )
+            return
+
+        try:
+            ch = await services.channels.add_channel(
+                admin_id=db_user.id,
+                chat_id=chat_id_str,
+                title=title,
+                invite_link=invite_link,
+            )
+        except BotError as exc:
+            await message.answer(exc.user_message, reply_markup=cancel_flow_keyboard())
+            return
+
+        await state.clear()
+        await message.answer(
+            f"✅ کانال خصوصی <b>{escape_html(ch.title)}</b> (<code>{escape_html(ch.chat_id)}</code>) "
+            f"با لینک {escape_html(ch.invite_link)} به جوین اجباری اضافه و فعال شد!",
+            reply_markup=admin_menu_keyboard(),
+        )
+        return
+
     parts = [p.strip() for p in (message.text or "").split("|")]
     if len(parts) != 3:
         await message.answer(
-            "❌ لطفاً دقیقاً ۳ بخش جداشده با | ارسال کنید.",
+            "❌ یا یک پیام از کانال را فوروارد کنید، یا دقیقاً ۳ بخش جداشده با | ارسال کنید.",
             reply_markup=cancel_flow_keyboard(),
         )
         return
