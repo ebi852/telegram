@@ -14,6 +14,7 @@ class DepositStates(StatesGroup):
 class CheckoutStates(StatesGroup):
     waiting_coupon = State()
     waiting_customer_note = State()
+    waiting_buyer_email = State()
 
 
 class ProfileStates(StatesGroup):
@@ -22,6 +23,7 @@ class ProfileStates(StatesGroup):
 
 class CartStates(StatesGroup):
     waiting_coupon = State()
+    waiting_buyer_email = State()
 
 
 class TicketStates(StatesGroup):

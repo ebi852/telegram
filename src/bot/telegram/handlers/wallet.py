@@ -312,12 +312,13 @@ async def msg_deposit_tracking(
         reply_markup=back_home_keyboard(),
     )
 
-    # Notify all configured admins with user's current balance + deposit details + receipt
+    # Notify all configured superusers with clickable Telegram link + user's current balance + receipt
     username_str = f"@{escape_html(db_user.username)}" if db_user.username else "ندارد"
     tracking_str = escape_html(deposit.tracking_code) if deposit.tracking_code else "وارد نشده"
+    user_link = f'<a href="tg://user?id={db_user.id}">{escape_html(db_user.full_name)}</a>'
     admin_caption = (
         f"📥 <b>درخواست واریز کارت‌به‌کارت جدید #{deposit.id}</b>\n\n"
-        f"• کاربر: <b>{escape_html(db_user.full_name)}</b> ({username_str})\n"
+        f"• کاربر: {user_link} ({username_str})\n"
         f"• آیدی عددی: <code>{db_user.id}</code>\n"
         f"• موجودی فعلی کاربر: <b>{format_toman(result.current_balance)}</b>\n"
         f"• مبلغ واریز: <b>{format_toman(int(deposit.amount))}</b>\n"

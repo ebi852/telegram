@@ -144,7 +144,10 @@ async def test_coupon_requires_gender_and_nickname_profile_completion_end_to_end
         )
     with pytest.raises(ProfileIncompleteError):
         await services.shop.purchase_product(
-            user_id=new_uid, product_id=vpn.id, coupon_code="WELCOME20"
+            user_id=new_uid,
+            product_id=vpn.id,
+            coupon_code="WELCOME20",
+            buyer_email="fresh@example.com",
         )
 
     # 2. Interactive Telegram checkout flow: clicking Apply Coupon prompts for gender -> nickname -> coupon!
@@ -176,7 +179,10 @@ async def test_coupon_requires_gender_and_nickname_profile_completion_end_to_end
     # Still incomplete (nickname missing) -> service still rejects coupon!
     with pytest.raises(ProfileIncompleteError):
         await services.shop.purchase_product(
-            user_id=new_uid, product_id=vpn.id, coupon_code="WELCOME20"
+            user_id=new_uid,
+            product_id=vpn.id,
+            coupon_code="WELCOME20",
+            buyer_email="fresh@example.com",
         )
 
     # Invalid nickname (symbols-only / too short) rejected

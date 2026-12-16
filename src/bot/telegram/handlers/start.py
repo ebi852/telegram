@@ -44,12 +44,14 @@ def _home_text(user: User) -> str:
 def _profile_text(user: User) -> str:
     nick = escape_html(user.nickname) if user.nickname else "تنظیم نشده"
     gender = UserService.gender_label(user.gender)
+    email = escape_html(user.email) if user.email else "ثبت نشده (هنگام خرید دریافت می‌شود)"
     status = "✅ تکمیل (مجاز به استفاده از کد تخفیف)" if UserService.is_profile_complete(user) else "⚠️ ناقص (برای استفاده از کد تخفیف تکمیل کنید)"
     return (
         "👤 <b>پروفایل کاربری شما</b>\n\n"
         f"• آیدی عددی تلگرام: <code>{user.id}</code>\n"
         f"• نیک‌نیم شما: <b>{nick}</b>\n"
         f"• جنسیت: <b>{gender}</b>\n"
+        f"• ایمیل: <code>{email}</code>\n"
         f"• وضعیت پروفایل: {status}"
     )
 
@@ -359,6 +361,8 @@ async def cb_view_order(
     ]
     if order.discount_amount > 0:
         lines.append(f"• تخفیف اعمال‌شده: {format_toman(int(order.discount_amount))}")
+    if order.buyer_email:
+        lines.append(f"• ایمیل ثبت‌شده: <code>{escape_html(order.buyer_email)}</code>")
     if order.customer_note:
         lines.append(f"• یادداشت شما: {escape_html(order.customer_note)}")
     if order.refund_reason:

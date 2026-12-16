@@ -433,11 +433,20 @@ async def test_financial_accounting_ledger_chain_invariant_under_mixed_workload(
 
         # Buy VPN (first 4 auto-stock, 5th falls back to manual)
         vpn_order = (
-            await services.shop.purchase_product(user_id=uid, product_id=vpn.id, coupon_code="STRESS20")
+            await services.shop.purchase_product(
+                user_id=uid,
+                product_id=vpn.id,
+                coupon_code="STRESS20",
+                buyer_email=f"stress{uid}@example.com",
+            )
         ).order
         # Buy Gemini manual
         gem_order = (
-            await services.shop.purchase_product(user_id=uid, product_id=gemini.id)
+            await services.shop.purchase_product(
+                user_id=uid,
+                product_id=gemini.id,
+                buyer_email=f"stress{uid}@example.com",
+            )
         ).order
 
         if idx % 2 == 0:

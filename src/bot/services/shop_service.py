@@ -18,7 +18,7 @@ from bot.core.exceptions import (
     StateTransitionError,
     ValidationError,
 )
-from bot.core.validators import validate_text
+from bot.core.validators import validate_email, validate_text
 from bot.db.engine import DatabaseManager
 from bot.db.models import (
     CouponUsage,
@@ -534,9 +534,10 @@ class ShopService:
         product_id: int,
         coupon_code: str | None = None,
         customer_note: str | None = None,
+        buyer_email: str | None = None,
         expected_final_price: int | None = None,
     ) -> PurchaseResult:
-        """Atomically verify balance, price consistency, coupon, allocate stock, and create order."""
+        """Atomically verify balance, buyer email, price consistency, coupon, stock, and create order."""
         if product_id <= 0:
             raise NotFoundError("❌ این محصول در دسترس نیست یا غیرفعال شده است.")
         clean_note = (
@@ -544,6 +545,7 @@ class ShopService:
             if customer_note
             else None
         )
+        explicit_email = validate_email(buyer_email) if buyer_email is not None else None
 
         async with self.db.write_transaction() as session:
             user_stmt = select(User).where(User.id == user_id)
@@ -554,6 +556,14 @@ class ShopService:
                 raise NotFoundError("❌ حساب کاربری یافت نشد. ابتدا /start را بزنید.")
             if user.is_banned:
                 raise BannedUserError()
+
+            resolved_email = explicit_email or user.email
+            if self.settings.require_buyer_email_on_purchase and not resolved_email:
+                raise ValidationError(
+                    "📧 وارد کردن ایمیل معتبر پیش از تکمیل خرید الزامی است (مثلاً: example@gmail.com)."
+                )
+            if explicit_email and user.email != explicit_email:
+                user.email = explicit_email
 
             product = await session.get(Product, product_id)
             if product is None or not product.is_active:
@@ -633,6 +643,7 @@ class ShopService:
                 encrypted_delivery_payload=(
                     claimed_item.encrypted_payload if claimed_item is not None else None
                 ),
+                buyer_email=resolved_email,
                 customer_note=clean_note,
                 fulfilled_at=now if claimed_item is not None else None,
             )

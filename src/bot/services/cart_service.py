@@ -17,7 +17,7 @@ from bot.core.exceptions import (
     PriceChangedError,
     ValidationError,
 )
-from bot.core.validators import validate_text
+from bot.core.validators import validate_email, validate_text
 from bot.db.engine import DatabaseManager
 from bot.db.models import (
     CartItem,
@@ -383,9 +383,11 @@ class CartService:
         *,
         user_id: int,
         coupon_code: str | None = None,
+        buyer_email: str | None = None,
         expected_final_price: int | None = None,
     ) -> CartCheckoutResult:
         """Atomically checkout all items in user's shopping cart in a single ACID transaction."""
+        explicit_email = validate_email(buyer_email) if buyer_email is not None else None
         async with self.db.write_transaction() as session:
             user_stmt = select(User).where(User.id == user_id)
             if not self.db.is_sqlite:
@@ -395,6 +397,14 @@ class CartService:
                 raise NotFoundError("❌ حساب کاربری یافت نشد.")
             if user.is_banned:
                 raise BannedUserError()
+
+            resolved_email = explicit_email or user.email
+            if self.settings.require_buyer_email_on_purchase and not resolved_email:
+                raise ValidationError(
+                    "📧 وارد کردن ایمیل معتبر پیش از تسویه سبد خرید الزامی است (مثلاً: example@gmail.com)."
+                )
+            if explicit_email and user.email != explicit_email:
+                user.email = explicit_email
 
             rows = (
                 await session.execute(
@@ -546,6 +556,7 @@ class CartService:
                         else OrderStatus.PENDING_FULFILLMENT.value
                     ),
                     encrypted_delivery_payload=inv_item.encrypted_payload if inv_item else None,
+                    buyer_email=resolved_email,
                     customer_note=ci.customer_note,
                     fulfilled_at=now if inv_item else None,
                 )

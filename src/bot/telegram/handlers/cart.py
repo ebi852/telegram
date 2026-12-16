@@ -9,7 +9,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 from bot.core.exceptions import BotError, ProfileIncompleteError
-from bot.core.validators import escape_html, format_toman
+from bot.core.validators import escape_html, format_toman, validate_email
 from bot.db.models import OrderStatus, ProductCategory, User
 from bot.services.cart_service import CartPreview
 from bot.services.container import ServiceContainer
@@ -18,6 +18,7 @@ from bot.telegram.callbacks import CartCB
 from bot.telegram.keyboards import (
     admin_order_action_keyboard,
     back_home_keyboard,
+    buyer_email_prompt_keyboard,
     cancel_flow_keyboard,
     cart_keyboard,
     gender_select_keyboard,
@@ -262,39 +263,37 @@ async def msg_cart_coupon(
     )
 
 
-@router.callback_query(CartCB.filter(F.action == "checkout"))
-async def cb_cart_checkout(
-    callback: CallbackQuery,
-    callback_data: CartCB,
-    state: FSMContext,
+async def _finalize_cart_checkout(
+    *,
+    reply_target: Message | None,
     bot: Bot,
+    state: FSMContext,
     services: ServiceContainer,
     db_user: User,
+    coupon: str | None,
+    buyer_email: str | None,
+    expected_price: int | None,
 ) -> None:
-    data = await state.get_data()
-    coupon = data.get("cart_coupon")
-    expected_price = callback_data.expected_price if callback_data.expected_price > 0 else None
-
-    try:
-        services.sensitive_rate_limiter.check_and_record(db_user.id, bucket="purchase")
-        res = await services.cart.checkout_cart(
-            user_id=db_user.id,
-            coupon_code=coupon,
-            expected_final_price=expected_price,
-        )
-    except BotError as exc:
-        await callback.answer(exc.user_message[:200], show_alert=True)
-        return
-
+    services.sensitive_rate_limiter.check_and_record(db_user.id, bucket="purchase")
+    res = await services.cart.checkout_cart(
+        user_id=db_user.id,
+        coupon_code=coupon,
+        buyer_email=buyer_email,
+        expected_final_price=expected_price,
+    )
     await state.clear()
-    await callback.answer("✅ تسویه سبد خرید با موفقیت انجام شد!")
+
+    saved_email = res.items[0].order.buyer_email if res.items else buyer_email
+    email_line = f"• ایمیل ثبت‌شده: <code>{escape_html(saved_email)}</code>\n" if saved_email else ""
 
     summary_lines = [
         f"🎉 <b>تسویه سبد خرید ({escape_html(res.cart_batch_id)}) با موفقیت انجام شد!</b>\n",
         f"• تعداد اقلام خریداری‌شده: <b>{len(res.items)} عدد</b>",
+        f"{email_line.rstrip()}" if email_line else "",
         f"• مبلغ کل پرداختی: <b>{format_toman(res.total_paid)}</b>",
         f"• مانده کیف پول شما: <b>{format_toman(res.balance_after)}</b>",
     ]
+    summary_lines = [line for line in summary_lines if line]
     if res.discount_amount > 0:
         summary_lines.append(f"• تخفیف اعمال‌شده: <b>{format_toman(res.discount_amount)}</b>")
 
@@ -311,22 +310,18 @@ async def cb_cart_checkout(
             f"\n⏳ <b>{len(manual_orders)} مورد</b> در صف تحویل دستی ادمین ثبت شد و به‌زودی ارسال می‌شود."
         )
 
-    if callback.message:
-        await callback.message.answer("\n".join(summary_lines), reply_markup=back_home_keyboard())
+    if reply_target:
+        await reply_target.answer("\n".join(summary_lines), reply_markup=back_home_keyboard())
         for auto in auto_items:
-            await callback.message.answer(
+            await reply_target.answer(
                 f"🔐 <b>تحویل آنی سفارش #{auto.order.id} — {escape_html(auto.order.product_title_snapshot)}</b>\n"
                 f"<pre><code>{escape_html(auto.delivered_plaintext)}</code></pre>"
             )
 
-    # Notify admins for any manual items in cart
     if manual_orders:
         fresh_buyer = await services.users.get_user(db_user.id) or db_user
         username_str = f"@{escape_html(fresh_buyer.username)}" if fresh_buyer.username else "ندارد"
-        profile_str = (
-            f"{escape_html(UserService.display_name(fresh_buyer))} "
-            f"({UserService.gender_label(fresh_buyer.gender)})"
-        )
+        buyer_link = f'<a href="tg://user?id={fresh_buyer.id}">{escape_html(UserService.display_name(fresh_buyer))}</a>'
         for order in manual_orders:
             note_str = escape_html(order.customer_note) if order.customer_note else "ندارد"
             admin_text = (
@@ -334,7 +329,8 @@ async def cb_cart_checkout(
                 f"• دسته‌بندی: <code>{escape_html(order.product_category)}</code>\n"
                 f"• محصول: <b>{escape_html(order.product_title_snapshot)}</b>\n"
                 f"• مبلغ: <b>{format_toman(int(order.final_price_toman))}</b>\n"
-                f"• کاربر: <b>{profile_str}</b> ({username_str} | <code>{fresh_buyer.id}</code>)\n"
+                f"• کاربر: {buyer_link} ({UserService.gender_label(fresh_buyer.gender)} | {username_str} | <code>{fresh_buyer.id}</code>)\n"
+                f"{email_line}"
                 f"• یادداشت مشتری: {note_str}"
             )
             kb = admin_order_action_keyboard(order)
@@ -344,7 +340,6 @@ async def cb_cart_checkout(
                 except Exception as exc:
                     logger.warning("Failed to notify admin %s about cart order #%s: %s", admin_id, order.id, type(exc).__name__)
 
-    # Notify referrer if commission was credited
     if res.referral_payout:
         ref_id, bonus = res.referral_payout
         try:
@@ -357,3 +352,114 @@ async def cb_cart_checkout(
             )
         except Exception as exc:
             logger.debug("Could not notify referrer %s: %s", ref_id, type(exc).__name__)
+
+
+@router.callback_query(CartCB.filter(F.action == "checkout"))
+async def cb_cart_checkout(
+    callback: CallbackQuery,
+    callback_data: CartCB,
+    state: FSMContext,
+    bot: Bot,
+    services: ServiceContainer,
+    db_user: User,
+) -> None:
+    data = await state.get_data()
+    coupon = data.get("cart_coupon")
+    expected_price = callback_data.expected_price if callback_data.expected_price > 0 else None
+
+    if services.settings.require_buyer_email_on_purchase:
+        fresh = await services.users.get_user(db_user.id) or db_user
+        await state.update_data(cart_expected_price=expected_price or 0)
+        await state.set_state(CartStates.waiting_buyer_email)
+        await callback.answer()
+        if callback.message:
+            kb = buyer_email_prompt_keyboard(
+                saved_email=fresh.email,
+                confirm_callback_data=CartCB(
+                    action="confirm_email",
+                    expected_price=expected_price or 0,
+                ).pack(),
+            )
+            prompt = (
+                "📧 <b>وارد کردن ایمیل برای تسویه سبد خرید</b>\n\n"
+                "لطفاً <b>ایمیل معتبر</b> خود را ارسال کنید (مثلاً: <code>example@gmail.com</code>):"
+            )
+            if fresh.email:
+                prompt += f"\n\nیا روی دکمه زیر بزنید تا با ایمیل قبلی شما (<code>{escape_html(fresh.email)}</code>) تسویه انجام شود:"
+            await callback.message.answer(prompt, reply_markup=kb)
+        return
+
+    try:
+        await _finalize_cart_checkout(
+            reply_target=callback.message,
+            bot=bot,
+            state=state,
+            services=services,
+            db_user=db_user,
+            coupon=coupon,
+            buyer_email=None,
+            expected_price=expected_price,
+        )
+    except BotError as exc:
+        await callback.answer(exc.user_message[:200], show_alert=True)
+        return
+    await callback.answer("✅ تسویه سبد خرید با موفقیت انجام شد!")
+
+
+@router.callback_query(CartCB.filter(F.action == "confirm_email"))
+async def cb_cart_confirm_saved_email(
+    callback: CallbackQuery,
+    callback_data: CartCB,
+    state: FSMContext,
+    bot: Bot,
+    services: ServiceContainer,
+    db_user: User,
+) -> None:
+    fresh = await services.users.get_user(db_user.id) or db_user
+    if not fresh.email:
+        await callback.answer("❌ ایمیل قبلی ثبت نشده است؛ لطفاً ایمیل خود را بنویسید.", show_alert=True)
+        return
+    data = await state.get_data()
+    expected_price = callback_data.expected_price if callback_data.expected_price > 0 else None
+    try:
+        await _finalize_cart_checkout(
+            reply_target=callback.message,
+            bot=bot,
+            state=state,
+            services=services,
+            db_user=db_user,
+            coupon=data.get("cart_coupon"),
+            buyer_email=fresh.email,
+            expected_price=expected_price,
+        )
+    except BotError as exc:
+        await callback.answer(exc.user_message[:200], show_alert=True)
+        return
+    await callback.answer("✅ تسویه سبد خرید با موفقیت انجام شد!")
+
+
+@router.message(CartStates.waiting_buyer_email)
+async def msg_cart_buyer_email(
+    message: Message,
+    state: FSMContext,
+    bot: Bot,
+    services: ServiceContainer,
+    db_user: User,
+) -> None:
+    try:
+        clean_email = validate_email(message.text or "")
+        data = await state.get_data()
+        expected_raw = int(data.get("cart_expected_price", 0))
+        await _finalize_cart_checkout(
+            reply_target=message,
+            bot=bot,
+            state=state,
+            services=services,
+            db_user=db_user,
+            coupon=data.get("cart_coupon"),
+            buyer_email=clean_email,
+            expected_price=expected_raw if expected_raw > 0 else None,
+        )
+    except BotError as exc:
+        await message.answer(exc.user_message, reply_markup=cancel_flow_keyboard())
+        return

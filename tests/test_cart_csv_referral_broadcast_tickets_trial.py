@@ -282,7 +282,9 @@ async def test_referral_system_commission_and_anti_fraud_guards(
         product_id=prod.id,
         raw_payloads=["vless://ref-completed-1@node.local:443", "vless://ref-completed-2@node.local:443"],
     )
-    purchase = await services.shop.purchase_product(user_id=invited, product_id=prod.id)
+    purchase = await services.shop.purchase_product(
+        user_id=invited, product_id=prod.id, buyer_email="invited@example.com"
+    )
     assert purchase.referral_payout == (referrer, 20_000)
     assert (await services.users.get_user(referrer)).balance == 20_000
 

@@ -110,6 +110,15 @@ async def seeded_users(services: ServiceContainer) -> dict[str, int]:
     await services.users.upsert_user(user_id=USER_B_ID, username="user_b", full_name="User B")
     await services.users.update_profile(user_id=USER_A_ID, gender=UserGender.MALE, nickname="Arash")
     await services.users.update_profile(user_id=USER_B_ID, gender=UserGender.FEMALE, nickname="Sara")
+    async with services.db.write_transaction() as session:
+        from bot.db.models import User as DbUser
+
+        ua = await session.get(DbUser, USER_A_ID)
+        ub = await session.get(DbUser, USER_B_ID)
+        if ua:
+            ua.email = "user_a@example.com"
+        if ub:
+            ub.email = "user_b@example.com"
     return {
         "admin": ADMIN_ID,
         "admin2": ADMIN_2_ID,

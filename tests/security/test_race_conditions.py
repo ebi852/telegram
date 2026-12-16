@@ -96,7 +96,12 @@ async def test_race_condition_last_stock_item_never_oversold(
         )
 
     results = await asyncio.gather(
-        *(services.shop.purchase_product(user_id=bid, product_id=vpn.id) for bid in buyer_ids),
+        *(
+            services.shop.purchase_product(
+                user_id=bid, product_id=vpn.id, buyer_email=f"buyer{bid}@example.com"
+            )
+            for bid in buyer_ids
+        ),
         return_exceptions=True,
     )
     successes = [r for r in results if not isinstance(r, Exception)]
@@ -235,7 +240,12 @@ async def test_race_condition_single_use_coupon_and_duplicate_deposit(
 
     coupon_results = await asyncio.gather(
         *(
-            services.shop.purchase_product(user_id=bid, product_id=prod.id, coupon_code="ONLYONE")
+            services.shop.purchase_product(
+                user_id=bid,
+                product_id=prod.id,
+                coupon_code="ONLYONE",
+                buyer_email=f"buyer{bid}@example.com",
+            )
             for bid in buyers
         ),
         return_exceptions=True,

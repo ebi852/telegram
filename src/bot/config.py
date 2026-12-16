@@ -74,6 +74,7 @@ class Settings(BaseSettings):
     dice_win_reward_toman: int = Field(default=15_000, ge=1_000, le=500_000)
     minigame_require_deposit_for_cash: bool = True
     enable_free_trial: bool = False
+    require_buyer_email_on_purchase: bool = True
 
     referral_commission_percent: int = Field(default=10, ge=0, le=50)
     max_cart_distinct_items: int = Field(default=10, ge=1, le=30)

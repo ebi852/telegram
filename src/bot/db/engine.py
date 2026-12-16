@@ -115,6 +115,8 @@ class DatabaseManager:
                 await conn.execute(text("ALTER TABLE users ADD COLUMN nickname VARCHAR(48)"))
             if "gender" not in user_cols:
                 await conn.execute(text("ALTER TABLE users ADD COLUMN gender VARCHAR(16)"))
+            if "email" not in user_cols:
+                await conn.execute(text("ALTER TABLE users ADD COLUMN email VARCHAR(128)"))
             if "referred_by" not in user_cols:
                 await conn.execute(text("ALTER TABLE users ADD COLUMN referred_by BIGINT"))
             if "has_claimed_trial" not in user_cols:
@@ -126,15 +128,21 @@ class DatabaseManager:
             order_cols = {str(r[1]).lower() for r in order_rows}
             if "cart_batch_id" not in order_cols:
                 await conn.execute(text("ALTER TABLE orders ADD COLUMN cart_batch_id VARCHAR(32)"))
+            if "buyer_email" not in order_cols:
+                await conn.execute(text("ALTER TABLE orders ADD COLUMN buyer_email VARCHAR(128)"))
         else:
             await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS nickname VARCHAR(48)"))
             await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS gender VARCHAR(16)"))
+            await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS email VARCHAR(128)"))
             await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS referred_by BIGINT"))
             await conn.execute(
                 text("ALTER TABLE users ADD COLUMN IF NOT EXISTS has_claimed_trial BOOLEAN NOT NULL DEFAULT FALSE")
             )
             await conn.execute(
                 text("ALTER TABLE orders ADD COLUMN IF NOT EXISTS cart_batch_id VARCHAR(32)")
+            )
+            await conn.execute(
+                text("ALTER TABLE orders ADD COLUMN IF NOT EXISTS buyer_email VARCHAR(128)")
             )
 
     async def verify_integrity(self) -> None:

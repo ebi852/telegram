@@ -9,7 +9,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 from bot.core.exceptions import BotError, ProfileIncompleteError
-from bot.core.validators import escape_html, format_toman, validate_text
+from bot.core.validators import escape_html, format_toman, validate_email, validate_text
 from bot.db.models import DeliveryMode, OrderStatus, ProductCategory, User
 from bot.services.container import ServiceContainer
 from bot.services.shop_service import CheckoutPreview
@@ -18,6 +18,7 @@ from bot.telegram.callbacks import NavCB, ProductCB
 from bot.telegram.keyboards import (
     admin_order_action_keyboard,
     back_home_keyboard,
+    buyer_email_prompt_keyboard,
     cancel_flow_keyboard,
     gender_select_keyboard,
     product_checkout_keyboard,
@@ -321,81 +322,70 @@ async def msg_customer_note(
     )
 
 
-@router.callback_query(ProductCB.filter(F.action == "buy"))
-async def cb_purchase_product(
-    callback: CallbackQuery,
-    callback_data: ProductCB,
-    state: FSMContext,
+async def _finalize_single_purchase(
+    *,
+    reply_target: Message | None,
     bot: Bot,
+    state: FSMContext,
     services: ServiceContainer,
     db_user: User,
-) -> None:
-    data = await state.get_data()
-    coupon_code = (
-        data.get("checkout_coupon")
-        if data.get("checkout_product_id") == callback_data.product_id
-        else None
+    product_id: int,
+    coupon_code: str | None,
+    customer_note: str | None,
+    buyer_email: str | None,
+    expected_price: int | None,
+) -> bool:
+    """Execute atomic single-product purchase and notify buyer, admins, and referrer."""
+    services.sensitive_rate_limiter.check_and_record(db_user.id, bucket="purchase")
+    result = await services.shop.purchase_product(
+        user_id=db_user.id,
+        product_id=product_id,
+        coupon_code=coupon_code,
+        customer_note=customer_note,
+        buyer_email=buyer_email,
+        expected_final_price=expected_price,
     )
-    customer_note = (
-        data.get("checkout_note")
-        if data.get("checkout_product_id") == callback_data.product_id
-        else None
-    )
-
-    try:
-        services.sensitive_rate_limiter.check_and_record(db_user.id, bucket="purchase")
-        expected_price = (
-            callback_data.expected_price if callback_data.expected_price > 0 else None
-        )
-        result = await services.shop.purchase_product(
-            user_id=db_user.id,
-            product_id=callback_data.product_id,
-            coupon_code=coupon_code,
-            customer_note=customer_note,
-            expected_final_price=expected_price,
-        )
-    except BotError as exc:
-        await callback.answer(exc.user_message[:200], show_alert=True)
-        return
-
     await state.clear()
-    await callback.answer("✅ خرید با موفقیت انجام شد!")
     order = result.order
+    email_line = f"• ایمیل ثبت‌شده: <code>{escape_html(order.buyer_email)}</code>\n" if order.buyer_email else ""
 
     if order.status == OrderStatus.COMPLETED.value and result.delivered_plaintext:
         text = (
             f"🎉 <b>خرید شما با موفقیت انجام و تحویل شد!</b>\n\n"
             f"• شماره سفارش: <code>#{order.id}</code>\n"
             f"• محصول: <b>{escape_html(order.product_title_snapshot)}</b>\n"
+            f"{email_line}"
             f"• مبلغ پرداختی: <b>{format_toman(int(order.final_price_toman))}</b>\n"
             f"• مانده کیف پول شما: <b>{format_toman(result.balance_after)}</b>\n\n"
             f"🔐 <b>اطلاعات سرویس / اشتراک شما:</b>\n"
             f"<pre><code>{escape_html(result.delivered_plaintext)}</code></pre>"
         )
-        if callback.message:
-            await callback.message.answer(text, reply_markup=back_home_keyboard())
+        if reply_target:
+            await reply_target.answer(text, reply_markup=back_home_keyboard())
     else:
         text = (
             f"✅ <b>سفارش #{order.id} با موفقیت ثبت شد!</b>\n\n"
             f"• محصول: <b>{escape_html(order.product_title_snapshot)}</b>\n"
+            f"{email_line}"
             f"• مبلغ پرداختی: <b>{format_toman(int(order.final_price_toman))}</b>\n"
             f"• مانده کیف پول شما: <b>{format_toman(result.balance_after)}</b>\n\n"
             f"⏳ سفارش شما برای تحویل دستی به ادمین ارسال شد و به‌زودی همین‌جا تحویل داده می‌شود."
         )
-        if callback.message:
-            await callback.message.answer(text, reply_markup=back_home_keyboard())
+        if reply_target:
+            await reply_target.answer(text, reply_markup=back_home_keyboard())
 
-        # Notify admins for manual fulfillment
+        # Notify all superusers with clickable Telegram profile link & buyer email
         fresh_buyer = await services.users.get_user(db_user.id) or db_user
         username_str = f"@{escape_html(fresh_buyer.username)}" if fresh_buyer.username else "ندارد"
         note_str = escape_html(order.customer_note) if order.customer_note else "ندارد"
-        profile_str = f"{escape_html(UserService.display_name(fresh_buyer))} ({UserService.gender_label(fresh_buyer.gender)})"
+        buyer_link = f'<a href="tg://user?id={fresh_buyer.id}">{escape_html(UserService.display_name(fresh_buyer))}</a>'
         admin_text = (
             f"📦 <b>سفارش جدید در انتظار تحویل دستی #{order.id}</b>\n\n"
             f"• دسته‌بندی: <code>{escape_html(order.product_category)}</code>\n"
             f"• محصول: <b>{escape_html(order.product_title_snapshot)}</b>\n"
             f"• مبلغ پرداختی: <b>{format_toman(int(order.final_price_toman))}</b>\n"
-            f"• کاربر: <b>{profile_str}</b> ({username_str} | <code>{fresh_buyer.id}</code>)\n"
+            f"• کاربر: {buyer_link} ({UserService.gender_label(fresh_buyer.gender)} | {username_str} | <code>{fresh_buyer.id}</code>)\n"
+            f"{email_line}"
             f"• یادداشت مشتری: {note_str}"
         )
         kb = admin_order_action_keyboard(order)
@@ -417,3 +407,151 @@ async def cb_purchase_product(
             )
         except Exception as exc:
             logger.debug("Could not notify referrer %s: %s", ref_id, type(exc).__name__)
+    return True
+
+
+@router.callback_query(ProductCB.filter(F.action == "buy"))
+async def cb_purchase_product(
+    callback: CallbackQuery,
+    callback_data: ProductCB,
+    state: FSMContext,
+    bot: Bot,
+    services: ServiceContainer,
+    db_user: User,
+) -> None:
+    data = await state.get_data()
+    coupon_code = (
+        data.get("checkout_coupon")
+        if data.get("checkout_product_id") == callback_data.product_id
+        else None
+    )
+    customer_note = (
+        data.get("checkout_note")
+        if data.get("checkout_product_id") == callback_data.product_id
+        else None
+    )
+    expected_price = callback_data.expected_price if callback_data.expected_price > 0 else None
+
+    if services.settings.require_buyer_email_on_purchase:
+        fresh = await services.users.get_user(db_user.id) or db_user
+        await state.update_data(
+            checkout_product_id=callback_data.product_id,
+            checkout_coupon=coupon_code,
+            checkout_note=customer_note,
+            checkout_expected_price=expected_price or 0,
+        )
+        await state.set_state(CheckoutStates.waiting_buyer_email)
+        await callback.answer()
+        if callback.message:
+            kb = buyer_email_prompt_keyboard(
+                saved_email=fresh.email,
+                confirm_callback_data=ProductCB(
+                    action="confirm_email",
+                    product_id=callback_data.product_id,
+                    expected_price=expected_price or 0,
+                ).pack(),
+            )
+            prompt = (
+                "📧 <b>وارد کردن ایمیل برای ثبت و تحویل خرید</b>\n\n"
+                "لطفاً <b>ایمیل معتبر</b> خود را ارسال کنید (مثلاً: <code>example@gmail.com</code>):"
+            )
+            if fresh.email:
+                prompt += f"\n\nیا روی دکمه زیر بزنید تا با ایمیل قبلی شما (<code>{escape_html(fresh.email)}</code>) خرید تکمیل شود:"
+            await callback.message.answer(prompt, reply_markup=kb)
+        return
+
+    try:
+        await _finalize_single_purchase(
+            reply_target=callback.message,
+            bot=bot,
+            state=state,
+            services=services,
+            db_user=db_user,
+            product_id=callback_data.product_id,
+            coupon_code=coupon_code,
+            customer_note=customer_note,
+            buyer_email=None,
+            expected_price=expected_price,
+        )
+    except BotError as exc:
+        await callback.answer(exc.user_message[:200], show_alert=True)
+        return
+    await callback.answer("✅ خرید با موفقیت انجام شد!")
+
+
+@router.callback_query(ProductCB.filter(F.action == "confirm_email"))
+async def cb_purchase_confirm_saved_email(
+    callback: CallbackQuery,
+    callback_data: ProductCB,
+    state: FSMContext,
+    bot: Bot,
+    services: ServiceContainer,
+    db_user: User,
+) -> None:
+    fresh = await services.users.get_user(db_user.id) or db_user
+    if not fresh.email:
+        await callback.answer("❌ ایمیل قبلی ثبت نشده است؛ لطفاً ایمیل خود را بنویسید.", show_alert=True)
+        return
+    data = await state.get_data()
+    coupon_code = (
+        data.get("checkout_coupon")
+        if data.get("checkout_product_id") == callback_data.product_id
+        else None
+    )
+    customer_note = (
+        data.get("checkout_note")
+        if data.get("checkout_product_id") == callback_data.product_id
+        else None
+    )
+    expected_price = callback_data.expected_price if callback_data.expected_price > 0 else None
+    try:
+        await _finalize_single_purchase(
+            reply_target=callback.message,
+            bot=bot,
+            state=state,
+            services=services,
+            db_user=db_user,
+            product_id=callback_data.product_id,
+            coupon_code=coupon_code,
+            customer_note=customer_note,
+            buyer_email=fresh.email,
+            expected_price=expected_price,
+        )
+    except BotError as exc:
+        await callback.answer(exc.user_message[:200], show_alert=True)
+        return
+    await callback.answer("✅ خرید با موفقیت انجام شد!")
+
+
+@router.message(CheckoutStates.waiting_buyer_email)
+async def msg_purchase_buyer_email(
+    message: Message,
+    state: FSMContext,
+    bot: Bot,
+    services: ServiceContainer,
+    db_user: User,
+) -> None:
+    try:
+        clean_email = validate_email(message.text or "")
+        data = await state.get_data()
+        product_id = int(data.get("checkout_product_id", 0))
+        if product_id <= 0:
+            await state.clear()
+            await message.answer("⚠️ نشست خرید منقضی شده است. لطفاً محصول را مجدداً انتخاب کنید.", reply_markup=back_home_keyboard())
+            return
+        expected_raw = int(data.get("checkout_expected_price", 0))
+        await _finalize_single_purchase(
+            reply_target=message,
+            bot=bot,
+            state=state,
+            services=services,
+            db_user=db_user,
+            product_id=product_id,
+            coupon_code=data.get("checkout_coupon"),
+            customer_note=data.get("checkout_note"),
+            buyer_email=clean_email,
+            expected_price=expected_raw if expected_raw > 0 else None,
+        )
+    except BotError as exc:
+        await message.answer(exc.user_message, reply_markup=cancel_flow_keyboard())
+        return

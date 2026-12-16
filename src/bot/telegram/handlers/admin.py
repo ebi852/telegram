@@ -383,11 +383,13 @@ async def cb_pending_orders(
         await callback.message.answer(f"📦 <b>{len(orders)} سفارش در انتظار تحویل دستی:</b>")
         for order in orders:
             note = escape_html(order.customer_note) if order.customer_note else "ندارد"
+            email_val = escape_html(order.buyer_email) if order.buyer_email else "ثبت نشده"
             text = (
                 f"📦 <b>سفارش #{order.id}</b> [{escape_html(order.product_category)}]\n"
                 f"• محصول: <b>{escape_html(order.product_title_snapshot)}</b>\n"
                 f"• مبلغ: {format_toman(int(order.final_price_toman))}\n"
-                f"• کاربر: <code>{order.user_id}</code>\n"
+                f"• کاربر: <a href=\"tg://user?id={order.user_id}\">مشاهده پروفایل</a> (<code>{order.user_id}</code>)\n"
+                f"• ایمیل خریدار: <code>{email_val}</code>\n"
                 f"• یادداشت مشتری: {note}"
             )
             await callback.message.answer(text, reply_markup=admin_order_action_keyboard(order))
@@ -1552,6 +1554,37 @@ async def cb_csv_download(
     )
 
 
+@router.callback_query(AdminCB.filter(F.action == "gui_report"))
+async def cb_gui_html_report(
+    callback: CallbackQuery,
+    bot: Bot,
+    services: ServiceContainer,
+    db_user: User,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_cb(callback, services, is_admin):
+        return
+    try:
+        report = await services.exports.export_gui_html_report(admin_id=db_user.id)
+    except BotError as exc:
+        await callback.answer(exc.user_message[:200], show_alert=True)
+        return
+
+    await callback.answer("🖥️ در حال ارسال داشبورد جدولی گرافیکی...")
+    chat_id = callback.message.chat.id if callback.message else db_user.id
+    doc = BufferedInputFile(report.content_bytes, filename=report.filename)
+    await bot.send_document(
+        chat_id=chat_id,
+        document=doc,
+        caption=(
+            "🖥️ <b>داشبورد جدولی گرافیکی (GUI / HTML)</b>\n"
+            f"• سفارش‌ها: <b>{report.orders_count:,}</b> | سبدهای فعال: <b>{report.carts_count:,}</b>\n"
+            f"• کاربران: <b>{report.users_count:,}</b> | واریزی‌ها: <b>{report.deposits_count:,}</b>\n\n"
+            "📌 فایل را روی گوشی یا کامپیوتر باز کنید تا جداول قابل جستجو، فیلتر پسر/دختر و خروجی PDF را ببینید."
+        ),
+    )
+
+
 @router.callback_query(AdminCB.filter(F.action == "db_backup"))
 async def cb_db_backup(
     callback: CallbackQuery,
@@ -1626,11 +1659,13 @@ async def msg_inspect_user_query(
     u = dossier.user
     uname = f"@{escape_html(u.username)}" if u.username else "ندارد"
     nick = escape_html(u.nickname) if u.nickname else "ندارد"
+    email_str = f"<code>{escape_html(u.email)}</code>" if u.email else "ندارد"
     ban_str = f"🚫 مسدود ({escape_html(u.ban_reason or 'بدون توضیح')})" if u.is_banned else "🟢 فعال"
     lines = [
         f"🔍 <b>پرونده کامل کاربر <code>{u.id}</code></b>\n",
-        f"• نام تلگرام: <b>{escape_html(u.full_name)}</b> ({uname})",
+        f"• پروفایل تلگرام: <a href=\"tg://user?id={u.id}\">{escape_html(u.full_name)}</a> ({uname})",
         f"• نیک‌نیم: <b>{nick}</b> | جنسیت: <b>{UserService.gender_label(u.gender)}</b>",
+        f"• ایمیل: {email_str}",
         f"• وضعیت حساب: {ban_str}",
         f"• موجودی فعلی: <b>{format_toman(dossier.wallet.balance)}</b>",
         f"• کل واریزهای تاییدشده: <b>{format_toman(dossier.wallet.total_deposited)}</b> ({dossier.approved_deposits_count} مورد)",

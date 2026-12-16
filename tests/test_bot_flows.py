@@ -184,7 +184,7 @@ async def test_full_end_to_end_deposit_purchase_vpn_gemini_and_dice_journey(
     )
     assert (await services.users.get_user(uid)).balance == 350_000
 
-    # 5. User buys VPN (auto-delivered immediately!)
+    # 5. User buys VPN (prompted for email -> enters email -> auto-delivered immediately!)
     buy_vpn_cb = AsyncMock(spec=CallbackQuery)
     buy_vpn_cb.answer = AsyncMock()
     buy_vpn_cb.message = AsyncMock()
@@ -192,16 +192,29 @@ async def test_full_end_to_end_deposit_purchase_vpn_gemini_and_dice_journey(
     await shop_handlers.cb_purchase_product(
         buy_vpn_cb, ProductCB(action="buy", product_id=vpn.id), user_fsm, bot, services, user_obj
     )
-    assert "vless://e2e-vpn-key@host:443" in buy_vpn_cb.message.answer.call_args.args[0]
+    assert "ایمیل" in buy_vpn_cb.message.answer.call_args.args[0]
+
+    email_vpn_msg = AsyncMock(spec=Message)
+    email_vpn_msg.text = "buyer_e2e@gmail.com"
+    email_vpn_msg.answer = AsyncMock()
+    await shop_handlers.msg_purchase_buyer_email(email_vpn_msg, user_fsm, bot, services, user_obj)
+    assert "vless://e2e-vpn-key@host:443" in email_vpn_msg.answer.call_args.args[0]
     assert (await services.users.get_user(uid)).balance == 250_000
 
-    # 6. User buys Gemini (manual fulfillment -> admin delivers!)
+    # 6. User buys Gemini (manual fulfillment -> confirms saved email -> admin delivers!)
     buy_gem_cb = AsyncMock(spec=CallbackQuery)
     buy_gem_cb.answer = AsyncMock()
     buy_gem_cb.message = AsyncMock()
     buy_gem_cb.message.answer = AsyncMock()
     await shop_handlers.cb_purchase_product(
         buy_gem_cb, ProductCB(action="buy", product_id=gemini.id), user_fsm, bot, services, user_obj
+    )
+    confirm_gem_cb = AsyncMock(spec=CallbackQuery)
+    confirm_gem_cb.answer = AsyncMock()
+    confirm_gem_cb.message = AsyncMock()
+    confirm_gem_cb.message.answer = AsyncMock()
+    await shop_handlers.cb_purchase_confirm_saved_email(
+        confirm_gem_cb, ProductCB(action="confirm_email", product_id=gemini.id), user_fsm, bot, services, user_obj
     )
     assert (await services.users.get_user(uid)).balance == 50_000
     pending_orders = await services.shop.list_pending_orders(admin_id=admin)

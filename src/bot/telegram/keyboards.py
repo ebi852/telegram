@@ -161,6 +161,25 @@ def cancel_flow_keyboard() -> InlineKeyboardMarkup:
     )
 
 
+def buyer_email_prompt_keyboard(
+    *,
+    saved_email: str | None,
+    confirm_callback_data: str,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    if saved_email:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"✅ استفاده از ایمیل قبلی ({saved_email[:32]})",
+                    callback_data=confirm_callback_data,
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton(text="❌ انصراف", callback_data=NavCB(action="cancel").pack())])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def profile_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -551,7 +570,13 @@ def admin_csv_menu_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="📥 CSV خریدها + جنسیت و نیک‌نیم مشتریان",
+                    text="🖥️ داشبورد جدولی گرافیکی (GUI / HTML)",
+                    callback_data=AdminCB(action="gui_report").pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📥 CSV خریدها + جنسیت، نیک‌نیم و ایمیل",
                     callback_data=AdminCB(action="csv_orders").pack(),
                 )
             ],

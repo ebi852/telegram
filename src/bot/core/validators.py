@@ -14,6 +14,9 @@ _TRACKING_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 _COUPON_CODE_RE = re.compile(r"^[A-Z0-9_-]{4,32}$")
 _CHANNEL_USERNAME_RE = re.compile(r"^@[A-Za-z][A-Za-z0-9_]{3,31}$")
 _CHANNEL_ID_RE = re.compile(r"^-100\d{5,18}$|^-\d{5,18}$")
+_EMAIL_RE = re.compile(
+    r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$"
+)
 _INVITE_LINK_RE = re.compile(r"^(?:https://t\.me/[A-Za-z0-9_+/=-]{3,128}|tg://join\?invite=[A-Za-z0-9_-]{4,64})$")
 _CARD_NUMBER_STRIP_RE = re.compile(r"[\s-]+")
 
@@ -166,6 +169,28 @@ def validate_text(
         raise ValidationError(f"❌ {field_name} خیلی کوتاه است (حداقل {min_len} کاراکتر).")
     if len(cleaned) > max_len:
         raise ValidationError(f"❌ {field_name} بیش از حد مجاز است (حداکثر {max_len} کاراکتر).")
+    return cleaned
+
+
+def validate_email(raw: str) -> str:
+    """Strictly validate and normalize a buyer email address (blocks spaces, control chars, and malformed domains)."""
+    if not isinstance(raw, str):
+        raise ValidationError("❌ فرمت ایمیل نامعتبر است.")
+    cleaned = raw.strip().lower()
+    if len(cleaned) < 6 or len(cleaned) > 120 or not cleaned.isascii():
+        raise ValidationError(
+            "❌ فرمت ایمیل نامعتبر است. لطفاً یک ایمیل معتبر وارد کنید (مثلاً: example@gmail.com)."
+        )
+    if ".." in cleaned or not _EMAIL_RE.fullmatch(cleaned):
+        raise ValidationError(
+            "❌ فرمت ایمیل نامعتبر است. لطفاً یک ایمیل معتبر وارد کنید (مثلاً: example@gmail.com)."
+        )
+    local_part, domain = cleaned.split("@", 1)
+    if local_part.startswith(".") or local_part.endswith("."):
+        raise ValidationError("❌ فرمت ایمیل نامعتبر است.")
+    tld = domain.rsplit(".", 1)[-1]
+    if len(tld) < 2 or not tld.isalpha():
+        raise ValidationError("❌ دامنه ایمیل نامعتبر است (مثلاً gmail.com).")
     return cleaned
 
 
