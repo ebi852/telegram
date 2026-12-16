@@ -9,7 +9,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 from bot.core.exceptions import BotError, ProfileIncompleteError
-from bot.core.validators import escape_html, format_toman, validate_email
+from bot.core.validators import escape_html, format_remaining_timer, format_toman, validate_email
 from bot.db.models import OrderStatus, ProductCategory, User
 from bot.services.cart_service import CartPreview
 from bot.services.container import ServiceContainer
@@ -33,24 +33,32 @@ def _format_cart_text(preview: CartPreview) -> str:
     if not preview.lines:
         return (
             "🛒 <b>سبد خرید شما خالی است.</b>\n\n"
-            "از بخش <b>خرید VPN</b> یا <b>خرید اکانت جمنای</b>، محصولات دلخواهتان را به سبد خرید اضافه کنید!"
+            "از بخش <b>خرید VPN</b> یا <b>اکانت‌های پرمیوم</b>، محصولات دلخواهتان را به سبد خرید اضافه کنید!"
         )
 
     lines = ["🛒 <b>سبد خرید شما</b>\n"]
     for idx, line in enumerate(preview.lines, start=1):
         icon = "🛡️" if line.product.category == ProductCategory.VPN.value else "✨"
+        unit_p = line.unit_price or int(line.product.price_toman)
+        price_str = (
+            f"🔥 <s>{format_toman(line.base_price)}</s> {format_toman(unit_p)}"
+            if line.is_on_sale
+            else format_toman(unit_p)
+        )
         lines.append(
             f"{idx}. {icon} <b>{escape_html(line.product.title)}</b>\n"
-            f"   تعداد: <b>{line.cart_item.quantity}</b> × {format_toman(int(line.product.price_toman))} "
+            f"   تعداد: <b>{line.cart_item.quantity}</b> × {price_str} "
             f"= <b>{format_toman(line.line_subtotal)}</b>"
         )
 
     lines.append(f"\n📦 مجموع تعداد اقلام: <b>{preview.total_quantity} عدد</b>")
     lines.append(f"💰 جمع کل سبد: <b>{format_toman(preview.unit_total)}</b>")
     if preview.coupon_code and preview.discount_amount > 0:
+        c_timer = format_remaining_timer(preview.coupon_expires_at)
+        t_part = f" (⏳ {c_timer})" if c_timer else ""
         lines.append(
             f"🎟️ کد تخفیف <code>{escape_html(preview.coupon_code)}</code>: "
-            f"<b>-{format_toman(preview.discount_amount)}</b>"
+            f"<b>-{format_toman(preview.discount_amount)}</b>{t_part}"
         )
         lines.append(f"💳 مبلغ نهایی قابل پرداخت: <b>{format_toman(preview.final_price)}</b>")
 

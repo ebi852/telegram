@@ -8,7 +8,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 from bot.core.exceptions import BotError
-from bot.core.validators import escape_html, format_toman
+from bot.core.validators import escape_html, format_remaining_timer, format_toman
 from bot.db.models import OrderStatus, User, UserGender
 from bot.services.container import ServiceContainer
 from bot.services.user_service import UserService
@@ -35,7 +35,7 @@ def _home_text(user: User) -> str:
         gender_badge = " 👧"
     return (
         f"👋 سلام <b>{escape_html(shown_name)}</b>{gender_badge} خوش آمدید!\n\n"
-        f"🛡️ فروشگاه خودکار <b>VPN</b> و <b>اشتراک Gemini</b>\n"
+        f"🛡️ فروشگاه خودکار <b>VPN</b> و <b>اکانت‌های پرمیوم (ChatGPT، Canva، Muse، Grok)</b>\n"
         f"💳 موجودی فعلی کیف پول شما: <b>{format_toman(int(user.balance))}</b>\n\n"
         f"از منوی زیر بخش مورد نظر خود را انتخاب کنید:"
     )
@@ -397,7 +397,11 @@ async def cb_my_coupons(
     lines = ["🎟️ <b>کدهای تخفیف اختصاصی فعال شما:</b>\n"]
     for c in coupons:
         cap = f" (سقف {format_toman(int(c.max_discount_toman))})" if c.max_discount_toman else ""
-        lines.append(f"• <code>{escape_html(c.code)}</code> — <b>{c.discount_percent}% تخفیف</b>{cap}")
+        rem = format_remaining_timer(c.expires_at)
+        timer_str = f" — ⏳ باقی‌مانده: <b>{rem}</b>" if rem else ""
+        lines.append(
+            f"• <code>{escape_html(c.code)}</code> — <b>{c.discount_percent}% تخفیف</b>{cap}{timer_str}"
+        )
     lines.append("\nهنگام خرید محصول، دکمه «ثبت کد تخفیف» را بزنید و کد را وارد کنید.")
     await _edit_or_send(callback, "\n".join(lines), reply_markup=back_home_keyboard())
 
@@ -415,7 +419,7 @@ async def cb_support(
         "📞 <b>راهنما و پشتیبانی</b>\n\n"
         "۱) ابتدا از بخش <b>کیف پول و واریز</b>، حساب خود را از طریق کارت‌به‌کارت شارژ کنید.\n"
         "۲) پس از تایید فیش توسط ادمین، موجودی کیف پول شما بلافاصله افزایش می‌یابد.\n"
-        "۳) سپس پلن VPN یا اشتراک Gemini مورد نظر را خریداری کنید.\n"
+        "۳) سپس پلن VPN یا اکانت پرمیوم (ChatGPT، Canva، Muse، Grok و ...) مورد نظر را خریداری کنید.\n"
         "۴) روزانه در بخش <b>مینی‌گیم</b> می‌توانید برنده اعتبار رایگان یا کد تخفیف شوید.\n\n"
         f"💬 ارتباط با پشتیبانی: {support_handle}"
     )

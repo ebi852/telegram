@@ -198,23 +198,36 @@ class CouponService:
         user_id: int,
         product_id: int,
     ) -> CouponPreview:
+        now = utcnow()
         async with self.db.session() as session:
             product = await session.get(Product, product_id)
             if product is None or not product.is_active:
                 raise NotFoundError("❌ محصول مورد نظر یافت نشد یا غیرفعال است.")
+            if product.available_until is not None and _as_utc(product.available_until) <= now:
+                raise NotFoundError("⏳ مهلت فروش این محصول به پایان رسیده است.")
+
+            unit_price = int(product.price_toman)
+            if (
+                product.sale_price_toman is not None
+                and product.sale_ends_at is not None
+                and int(product.sale_price_toman) < unit_price
+                and _as_utc(product.sale_ends_at) > now
+            ):
+                unit_price = int(product.sale_price_toman)
+
             coupon, discount = await validate_and_price_coupon_in_tx(
                 session,
                 is_sqlite=True,  # read-only preview
                 code=code,
                 user_id=user_id,
                 product_category=product.category,
-                unit_price=int(product.price_toman),
+                unit_price=unit_price,
             )
             return CouponPreview(
                 coupon=coupon,
-                unit_price=int(product.price_toman),
+                unit_price=unit_price,
                 discount_amount=discount,
-                final_price=int(product.price_toman) - discount,
+                final_price=unit_price - discount,
             )
 
     async def list_user_active_coupons(self, user_id: int) -> list[Coupon]:

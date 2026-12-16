@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import secrets
 from dataclasses import dataclass
+from datetime import datetime
 
 from sqlalchemy import delete, func, select
 
@@ -35,6 +36,7 @@ from bot.db.models import (
 from bot.services.audit_service import record_audit
 from bot.services.coupon_service import validate_and_price_coupon_in_tx
 from bot.services.referral_service import credit_referral_commission_in_tx
+from bot.services.shop_service import effective_unit_price, is_product_available_now
 from bot.services.wallet_service import apply_balance_delta
 
 
@@ -44,6 +46,10 @@ class CartLinePreview:
     product: Product
     available_stock: int
     line_subtotal: int
+    unit_price: int = 0
+    base_price: int = 0
+    is_on_sale: bool = False
+    manual_stock: int | None = None
 
 
 @dataclass(slots=True)
@@ -57,6 +63,7 @@ class CartPreview:
     has_sufficient_balance: bool
     shortfall: int
     coupon_code: str | None
+    coupon_expires_at: datetime | None = None
 
 
 @dataclass(slots=True)
@@ -118,6 +125,9 @@ class CartService:
             product = await session.get(Product, product_id)
             if product is None or not product.is_active:
                 raise NotFoundError("❌ این محصول در دسترس نیست یا غیرفعال شده است.")
+            now = utcnow()
+            if not is_product_available_now(product, now=now):
+                raise OutOfStockError("⏳ مهلت فروش این محصول به پایان رسیده است.")
 
             existing_items = list(
                 (
@@ -139,7 +149,8 @@ class CartService:
                 )
 
             new_qty = (int(existing.quantity) + quantity) if existing else quantity
-            if product.delivery_mode == DeliveryMode.AUTO_STOCK.value:
+            mode = DeliveryMode(product.delivery_mode)
+            if mode == DeliveryMode.AUTO_STOCK:
                 stock_cnt = (
                     await session.scalar(
                         select(func.count(InventoryItem.id)).where(
@@ -153,8 +164,27 @@ class CartService:
                     raise OutOfStockError(
                         f"❌ موجودی انبار این محصول فقط {stock_cnt} عدد است."
                     )
+            elif mode == DeliveryMode.MANUAL and product.manual_stock is not None:
+                if int(product.manual_stock) < new_qty:
+                    raise OutOfStockError(
+                        f"❌ ظرفیت موجود این محصول (فعالسازی روی ایمیل) فقط {int(product.manual_stock)} عدد است."
+                    )
+            elif mode == DeliveryMode.AUTO_OR_MANUAL and product.manual_stock is not None:
+                stock_cnt = (
+                    await session.scalar(
+                        select(func.count(InventoryItem.id)).where(
+                            InventoryItem.product_id == product_id,
+                            InventoryItem.status == InventoryStatus.AVAILABLE.value,
+                        )
+                    )
+                    or 0
+                )
+                total_cap = int(stock_cnt) + int(product.manual_stock)
+                if total_cap < new_qty:
+                    raise OutOfStockError(
+                        f"❌ مجموع موجودی این محصول فقط {total_cap} عدد است."
+                    )
 
-            now = utcnow()
             if existing is not None:
                 existing.quantity = new_qty
                 if clean_note is not None:
@@ -219,8 +249,14 @@ class CartService:
                 await session.delete(target)
                 await session.flush()
                 raise NotFoundError("❌ این محصول غیرفعال شده و از سبد حذف گردید.")
+            now = utcnow()
+            if not is_product_available_now(product, now=now):
+                await session.delete(target)
+                await session.flush()
+                raise OutOfStockError("⏳ مهلت فروش این محصول به پایان رسیده و از سبد حذف گردید.")
 
-            if product.delivery_mode == DeliveryMode.AUTO_STOCK.value:
+            mode = DeliveryMode(product.delivery_mode)
+            if mode == DeliveryMode.AUTO_STOCK:
                 stock_cnt = (
                     await session.scalar(
                         select(func.count(InventoryItem.id)).where(
@@ -232,9 +268,27 @@ class CartService:
                 )
                 if stock_cnt < new_qty:
                     raise OutOfStockError(f"❌ موجودی انبار این محصول فقط {stock_cnt} عدد است.")
+            elif mode == DeliveryMode.MANUAL and product.manual_stock is not None:
+                if int(product.manual_stock) < new_qty:
+                    raise OutOfStockError(
+                        f"❌ ظرفیت موجود این محصول (فعالسازی روی ایمیل) فقط {int(product.manual_stock)} عدد است."
+                    )
+            elif mode == DeliveryMode.AUTO_OR_MANUAL and product.manual_stock is not None:
+                stock_cnt = (
+                    await session.scalar(
+                        select(func.count(InventoryItem.id)).where(
+                            InventoryItem.product_id == product_id,
+                            InventoryItem.status == InventoryStatus.AVAILABLE.value,
+                        )
+                    )
+                    or 0
+                )
+                total_cap = int(stock_cnt) + int(product.manual_stock)
+                if total_cap < new_qty:
+                    raise OutOfStockError(f"❌ مجموع موجودی این محصول فقط {total_cap} عدد است.")
 
             target.quantity = new_qty
-            target.updated_at = utcnow()
+            target.updated_at = now
             await session.flush()
             return target
 
@@ -265,7 +319,8 @@ class CartService:
                 )
             ).all()
 
-            active_rows = [(ci, p) for ci, p in rows if p.is_active]
+            now = utcnow()
+            active_rows = [(ci, p) for ci, p in rows if is_product_available_now(p, now=now)]
             if not active_rows:
                 return CartPreview(
                     lines=[],
@@ -277,6 +332,7 @@ class CartService:
                     has_sufficient_balance=True,
                     shortfall=0,
                     coupon_code=None,
+                    coupon_expires_at=None,
                 )
 
             pids = [p.id for _, p in active_rows]
@@ -296,7 +352,8 @@ class CartService:
             unit_total = 0
             total_qty = 0
             for ci, p in active_rows:
-                sub = int(p.price_toman) * int(ci.quantity)
+                unit_p, is_sale = effective_unit_price(p, now=now)
+                sub = unit_p * int(ci.quantity)
                 unit_total += sub
                 total_qty += int(ci.quantity)
                 lines.append(
@@ -305,11 +362,16 @@ class CartService:
                         product=p,
                         available_stock=stock_map.get(p.id, 0),
                         line_subtotal=sub,
+                        unit_price=unit_p,
+                        base_price=int(p.price_toman),
+                        is_on_sale=is_sale,
+                        manual_stock=p.manual_stock,
                     )
                 )
 
             discount = 0
             applied_code: str | None = None
+            coupon_expires_at: datetime | None = None
             if coupon_code:
                 # Compute eligible subtotal if coupon has category restriction
                 categories_in_cart = {line.product.category for line in lines}
@@ -325,7 +387,7 @@ class CartService:
                         unit_price=unit_total,
                     )
                 except CouponError:
-                    # Retry with other category if cart has mixed VPN & GEMINI
+                    # Retry with other category if cart has mixed VPN & PREMIUM
                     matched = None
                     for cat in categories_in_cart:
                         if cat == probe_cat:
@@ -361,6 +423,7 @@ class CartService:
                     discount = min(discount, int(coupon.max_discount_toman))
                 discount = max(0, min(discount, unit_total - 1))
                 applied_code = coupon.code
+                coupon_expires_at = coupon.expires_at
 
             final_price = unit_total - discount
             balance = int(user.balance)
@@ -376,6 +439,7 @@ class CartService:
                 has_sufficient_balance=balance >= final_price,
                 shortfall=shortfall,
                 coupon_code=applied_code,
+                coupon_expires_at=coupon_expires_at,
             )
 
     async def checkout_cart(
@@ -406,25 +470,32 @@ class CartService:
             if explicit_email and user.email != explicit_email:
                 user.email = explicit_email
 
-            rows = (
-                await session.execute(
-                    select(CartItem, Product)
-                    .join(Product, CartItem.product_id == Product.id)
-                    .where(CartItem.user_id == user_id)
-                    .order_by(CartItem.id.asc())
-                )
-            ).all()
+            cart_stmt = (
+                select(CartItem, Product)
+                .join(Product, CartItem.product_id == Product.id)
+                .where(CartItem.user_id == user_id)
+                .order_by(CartItem.id.asc())
+            )
+            if not self.db.is_sqlite:
+                cart_stmt = cart_stmt.with_for_update(of=Product)
+            rows = (await session.execute(cart_stmt)).all()
 
             if not rows:
                 raise ValidationError("🛒 سبد خرید شما خالی است.")
 
+            now = utcnow()
             for _, prod in rows:
                 if not prod.is_active:
                     raise ValidationError(
                         f"❌ محصول «{prod.title}» غیرفعال شده است. لطفاً آن را از سبد حذف کنید."
                     )
+                if not is_product_available_now(prod, now=now):
+                    raise OutOfStockError(
+                        f"⏳ مهلت فروش محصول «{prod.title}» به پایان رسیده است. لطفاً آن را از سبد حذف کنید."
+                    )
 
-            unit_total = sum(int(p.price_toman) * int(ci.quantity) for ci, p in rows)
+            price_map = {p.id: effective_unit_price(p, now=now)[0] for _, p in rows}
+            unit_total = sum(price_map[p.id] * int(ci.quantity) for ci, p in rows)
             categories_in_cart = {p.category for _, p in rows}
 
             discount = 0
@@ -462,7 +533,7 @@ class CartService:
                     coupon, _ = matched
 
                 eligible_total = sum(
-                    int(p.price_toman) * int(ci.quantity)
+                    price_map[p.id] * int(ci.quantity)
                     for ci, p in rows
                     if coupon.category_restriction is None
                     or p.category == coupon.category_restriction
@@ -478,8 +549,9 @@ class CartService:
             if expected_final_price is not None and final_price != expected_final_price:
                 raise PriceChangedError(expected_price=expected_final_price, actual_price=final_price)
 
-            # Allocate stock for each unit BEFORE deducting balance (still inside single ACID tx!)
+            # Allocate stock & numeric manual capacity BEFORE deducting balance (all inside single ACID tx!)
             expanded_units: list[tuple[CartItem, Product, InventoryItem | None, DeliveryMode]] = []
+            manual_decrements: list[tuple[Product, int]] = []
             for ci, prod in rows:
                 mode = DeliveryMode(prod.delivery_mode)
                 qty = int(ci.quantity)
@@ -503,6 +575,14 @@ class CartService:
                             f"❌ موجودی انبار محصول «{prod.title}» کافی نیست (موجود: {len(claimed_list)} عدد)."
                         )
 
+                manual_needed = qty - len(claimed_list)
+                if manual_needed > 0 and prod.manual_stock is not None:
+                    if int(prod.manual_stock) < manual_needed:
+                        raise OutOfStockError(
+                            f"❌ ظرفیت باقی‌مانده محصول «{prod.title}» کافی نیست (ظرفیت فعلی: {int(prod.manual_stock)} عدد)."
+                        )
+                    manual_decrements.append((prod, manual_needed))
+
                 for i in range(qty):
                     if i < len(claimed_list):
                         expanded_units.append((ci, prod, claimed_list[i], DeliveryMode.AUTO_STOCK))
@@ -523,13 +603,17 @@ class CartService:
                 actor_id=user_id,
             )
 
+            # Atomically reserve manual slots
+            for prod, manual_needed in manual_decrements:
+                prod.manual_stock = int(prod.manual_stock) - manual_needed  # type: ignore[arg-type]
+                prod.updated_at = now
+
             # Distribute discount proportionally across expanded orders so sum(final_price_toman) == final_price
             remaining_discount = discount
-            now = utcnow()
             delivered_items: list[CartDeliveredItem] = []
 
             for idx, (ci, prod, inv_item, mode_used) in enumerate(expanded_units):
-                unit_p = int(prod.price_toman)
+                unit_p = price_map[prod.id]
                 if discount > 0 and remaining_discount > 0:
                     if idx == len(expanded_units) - 1:
                         item_disc = min(remaining_discount, unit_p)

@@ -6,7 +6,7 @@ from aiogram.filters.callback_data import CallbackData
 
 
 class NavCB(CallbackData, prefix="nav"):
-    action: str  # home, vpn, gemini, wallet, orders, minigames, support, coupons, cancel, recheck_join
+    action: str  # home, vpn, premium, gemini, wallet, orders, minigames, support, coupons, cancel, recheck_join
 
 
 class ProductCB(CallbackData, prefix="prod"):

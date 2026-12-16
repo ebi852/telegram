@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import re
+from datetime import UTC, datetime
 
 from bot.core.exceptions import ValidationError
 
@@ -39,6 +40,34 @@ def escape_html(text: str | int | None) -> str:
 def format_toman(amount: int) -> str:
     """Format an integer amount in Tomans with thousand separators."""
     return f"{amount:,} تومان"
+
+
+def format_remaining_timer(
+    target_dt: datetime | None,
+    *,
+    now: datetime | None = None,
+) -> str | None:
+    """Format a UTC target datetime into a readable Persian countdown timer string."""
+    if target_dt is None:
+        return None
+    current = now or datetime.now(UTC)
+    target = target_dt.replace(tzinfo=UTC) if target_dt.tzinfo is None else target_dt.astimezone(UTC)
+    total_sec = int((target - current).total_seconds())
+    if total_sec <= 0:
+        return "منقضی شده"
+    days, rem = divmod(total_sec, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, seconds = divmod(rem, 60)
+    parts: list[str] = []
+    if days > 0:
+        parts.append(f"{days} روز")
+    if hours > 0:
+        parts.append(f"{hours} ساعت")
+    if minutes > 0 and days == 0:
+        parts.append(f"{minutes} دقیقه")
+    if not parts:
+        parts.append(f"{max(1, seconds)} ثانیه")
+    return " و ".join(parts)
 
 
 def parse_positive_int(

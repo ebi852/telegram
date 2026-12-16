@@ -1,4 +1,4 @@
-"""Initial sample product & forced channel seeding (idempotent, only on empty tables)."""
+"""Initial sample product & forced channel seeding (idempotent, VPN + Premium Accounts pack)."""
 
 from __future__ import annotations
 
@@ -8,9 +8,48 @@ from bot.config import Settings
 from bot.db.engine import DatabaseManager
 from bot.db.models import DeliveryMode, ForcedChannel, Product, ProductCategory
 
+DEFAULT_PREMIUM_PACK: tuple[dict[str, object], ...] = (
+    {
+        "title": "اشتراک ChatGPT Plus (یک‌ماهه — روی ایمیل شما)",
+        "description": "فعالسازی قانونی و اختصاصی چت جی‌پی‌تی پلاس روی ایمیل شخصی شما با پشتیبانی کامل",
+        "price_toman": 490_000,
+        "duration_days": 30,
+        "manual_stock": 15,
+        "delivery_mode": DeliveryMode.MANUAL.value,
+        "sort_order": 10,
+    },
+    {
+        "title": "اشتراک Canva Pro (یک‌ماهه — روی ایمیل شما)",
+        "description": "فعالسازی اکانت کانوا پرو با دسترسی کامل به قالب‌ها، فونت‌ها و ابزارهای هوش مصنوعی روی ایمیل شما",
+        "price_toman": 120_000,
+        "duration_days": 30,
+        "manual_stock": 25,
+        "delivery_mode": DeliveryMode.MANUAL.value,
+        "sort_order": 20,
+    },
+    {
+        "title": "اشتراک Muse Pro (یک‌ماهه — روی ایمیل شما)",
+        "description": "فعالسازی اختصاصی اشتراک Muse روی ایمیل شخصی شما با تحویل سریع توسط ادمین",
+        "price_toman": 320_000,
+        "duration_days": 30,
+        "manual_stock": 10,
+        "delivery_mode": DeliveryMode.MANUAL.value,
+        "sort_order": 30,
+    },
+    {
+        "title": "اشتراک Grok / SuperGrok (یک‌ماهه — روی ایمیل شما)",
+        "description": "فعالسازی اشتراک گراک (SuperGrok) با دسترسی کامل به مدل‌های جدید روی ایمیل شما",
+        "price_toman": 550_000,
+        "duration_days": 30,
+        "manual_stock": 10,
+        "delivery_mode": DeliveryMode.MANUAL.value,
+        "sort_order": 40,
+    },
+)
+
 
 async def seed_initial_data(db: DatabaseManager, settings: Settings) -> None:
-    """Seed initial forced channels from .env and optional sample VPN & Gemini products."""
+    """Seed initial forced channels from .env and optional sample VPN & Premium products."""
     channels = settings.parsed_forced_channels()
 
     async with db.write_transaction() as session:
@@ -42,6 +81,7 @@ async def seed_initial_data(db: DatabaseManager, settings: Settings) -> None:
                         price_toman=95_000,
                         duration_days=30,
                         traffic_gb=30,
+                        manual_stock=20,
                         delivery_mode=DeliveryMode.AUTO_OR_MANUAL.value,
                         is_active=True,
                         sort_order=10,
@@ -53,6 +93,7 @@ async def seed_initial_data(db: DatabaseManager, settings: Settings) -> None:
                         price_toman=165_000,
                         duration_days=30,
                         traffic_gb=60,
+                        manual_stock=20,
                         delivery_mode=DeliveryMode.AUTO_OR_MANUAL.value,
                         is_active=True,
                         sort_order=20,
@@ -64,31 +105,25 @@ async def seed_initial_data(db: DatabaseManager, settings: Settings) -> None:
                         price_toman=390_000,
                         duration_days=90,
                         traffic_gb=150,
+                        manual_stock=10,
                         delivery_mode=DeliveryMode.AUTO_OR_MANUAL.value,
                         is_active=True,
                         sort_order=30,
                     ),
-                    Product(
-                        category=ProductCategory.GEMINI.value,
-                        title="اشتراک Gemini Advanced (یک‌ماهه - آماده تحویل)",
-                        description="تحویل خودکار در صورت وجود موجودی در انبار، و در غیر این صورت تحویل دستی توسط ادمین",
-                        price_toman=350_000,
-                        duration_days=30,
-                        traffic_gb=None,
-                        delivery_mode=DeliveryMode.AUTO_OR_MANUAL.value,
-                        is_active=True,
-                        sort_order=10,
-                    ),
-                    Product(
-                        category=ProductCategory.GEMINI.value,
-                        title="فعالسازی اشتراک Gemini روی ایمیل شخصی (تحویل دستی)",
-                        description="پس از ثبت سفارش، ادمین مراحل فعالسازی را از طریق ربات تحویل می‌دهد",
-                        price_toman=480_000,
-                        duration_days=30,
-                        traffic_gb=None,
-                        delivery_mode=DeliveryMode.MANUAL.value,
-                        is_active=True,
-                        sort_order=20,
-                    ),
                 ]
+                for item in DEFAULT_PREMIUM_PACK:
+                    samples.append(
+                        Product(
+                            category=ProductCategory.PREMIUM.value,
+                            title=str(item["title"]),
+                            description=str(item["description"]),
+                            price_toman=int(item["price_toman"]),
+                            duration_days=int(item["duration_days"]),
+                            traffic_gb=None,
+                            manual_stock=int(item["manual_stock"]),
+                            delivery_mode=str(item["delivery_mode"]),
+                            is_active=True,
+                            sort_order=int(item["sort_order"]),
+                        )
+                    )
                 session.add_all(samples)

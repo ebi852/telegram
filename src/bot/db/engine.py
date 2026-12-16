@@ -130,6 +130,17 @@ class DatabaseManager:
                 await conn.execute(text("ALTER TABLE orders ADD COLUMN cart_batch_id VARCHAR(32)"))
             if "buyer_email" not in order_cols:
                 await conn.execute(text("ALTER TABLE orders ADD COLUMN buyer_email VARCHAR(128)"))
+
+            prod_rows = (await conn.execute(text("PRAGMA table_info(products)"))).all()
+            prod_cols = {str(r[1]).lower() for r in prod_rows}
+            if "manual_stock" not in prod_cols:
+                await conn.execute(text("ALTER TABLE products ADD COLUMN manual_stock INTEGER"))
+            if "sale_price_toman" not in prod_cols:
+                await conn.execute(text("ALTER TABLE products ADD COLUMN sale_price_toman BIGINT"))
+            if "sale_ends_at" not in prod_cols:
+                await conn.execute(text("ALTER TABLE products ADD COLUMN sale_ends_at DATETIME"))
+            if "available_until" not in prod_cols:
+                await conn.execute(text("ALTER TABLE products ADD COLUMN available_until DATETIME"))
         else:
             await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS nickname VARCHAR(48)"))
             await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS gender VARCHAR(16)"))
@@ -144,6 +155,30 @@ class DatabaseManager:
             await conn.execute(
                 text("ALTER TABLE orders ADD COLUMN IF NOT EXISTS buyer_email VARCHAR(128)")
             )
+            await conn.execute(
+                text("ALTER TABLE products ADD COLUMN IF NOT EXISTS manual_stock INTEGER")
+            )
+            await conn.execute(
+                text("ALTER TABLE products ADD COLUMN IF NOT EXISTS sale_price_toman BIGINT")
+            )
+            await conn.execute(
+                text("ALTER TABLE products ADD COLUMN IF NOT EXISTS sale_ends_at TIMESTAMPTZ")
+            )
+            await conn.execute(
+                text("ALTER TABLE products ADD COLUMN IF NOT EXISTS available_until TIMESTAMPTZ")
+            )
+
+        # Seamlessly migrate legacy GEMINI category records to PREMIUM without data loss
+        await conn.execute(text("UPDATE products SET category = 'PREMIUM' WHERE category = 'GEMINI'"))
+        await conn.execute(
+            text("UPDATE orders SET product_category = 'PREMIUM' WHERE product_category = 'GEMINI'")
+        )
+        await conn.execute(
+            text(
+                "UPDATE coupons SET category_restriction = 'PREMIUM' "
+                "WHERE category_restriction = 'GEMINI'"
+            )
+        )
 
     async def verify_integrity(self) -> None:
         """Run startup security & storage integrity check (SQLite PRAGMA integrity_check & FK)."""

@@ -30,6 +30,7 @@ from bot.db.models import (
     utcnow,
 )
 from bot.services.audit_service import record_audit
+from bot.services.shop_service import effective_unit_price
 
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "|")
 
@@ -212,7 +213,8 @@ class ExportService:
         ]
         rows: list[list[object]] = []
         for ci, user, prod in result:
-            line_total = int(prod.price_toman) * int(ci.quantity)
+            unit_p, _ = effective_unit_price(prod)
+            line_total = unit_p * int(ci.quantity)
             rows.append(
                 [
                     ci.id,
@@ -226,7 +228,7 @@ class ExportService:
                     prod.category,
                     prod.title,
                     int(ci.quantity),
-                    int(prod.price_toman),
+                    unit_p,
                     line_total,
                     int(user.balance),
                     ci.customer_note or "",
@@ -622,7 +624,8 @@ class ExportService:
         for ci, user, prod in cart_rows:
             g_label = _gender_persian(user.gender)
             uname = f"@{user.username}" if user.username else "—"
-            line_total = int(prod.price_toman) * int(ci.quantity)
+            unit_p, _ = effective_unit_price(prod)
+            line_total = unit_p * int(ci.quantity)
             cart_trs.append(
                 f'<tr data-gender="{escape_html(g_label)}" data-cat="{escape_html(prod.category)}">'
                 f"<td>#{ci.id}</td>"
@@ -690,7 +693,7 @@ class ExportService:
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';">
-<title>داشبورد گرافیکی مدیریت فروش VPN و Gemini</title>
+<title>داشبورد گرافیکی مدیریت فروش VPN و اکانت‌های پرمیوم</title>
 <style>
   :root {{
     --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #f1f5f9;
@@ -764,7 +767,7 @@ class ExportService:
     <select id="catFilter" onchange="applyFilters()">
       <option value="">همه دسته‌ها</option>
       <option value="VPN">فقط VPN</option>
-      <option value="GEMINI">فقط GEMINI</option>
+      <option value="PREMIUM">فقط اکانت‌های پرمیوم</option>
     </select>
     <button class="print-btn" onclick="window.print()">🖨️ چاپ / ذخیره PDF</button>
   </div>

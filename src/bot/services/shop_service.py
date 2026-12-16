@@ -1,8 +1,9 @@
-"""VPN & Gemini shop service with encrypted inventory, atomic checkout, fulfillment, and refunds."""
+"""VPN & Premium Accounts shop service with encrypted inventory, numeric manual capacity, timers, and refunds."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import desc, func, select, update
@@ -33,6 +34,7 @@ from bot.db.models import (
     WalletTxType,
     utcnow,
 )
+from bot.db.seed import DEFAULT_PREMIUM_PACK
 from bot.services.audit_service import record_audit
 from bot.services.coupon_service import validate_and_price_coupon_in_tx
 from bot.services.referral_service import (
@@ -44,10 +46,65 @@ from bot.services.wallet_service import apply_balance_delta
 _UNSET: Any = object()
 
 
+def _as_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def effective_unit_price(product: Product, *, now: datetime | None = None) -> tuple[int, bool]:
+    """Return (active_unit_price, is_on_timed_sale). Automatically reverts when sale timer expires."""
+    current = now or utcnow()
+    base_price = int(product.price_toman)
+    if (
+        product.sale_price_toman is not None
+        and product.sale_ends_at is not None
+        and int(product.sale_price_toman) < base_price
+        and _as_utc(product.sale_ends_at) > current
+    ):
+        return int(product.sale_price_toman), True
+    return base_price, False
+
+
+def is_product_available_now(product: Product, *, now: datetime | None = None) -> bool:
+    """Check both active flag and optional availability countdown timer."""
+    if not product.is_active:
+        return False
+    if product.available_until is None:
+        return True
+    current = now or utcnow()
+    return _as_utc(product.available_until) > current
+
+
 @dataclass(slots=True)
 class ProductWithStock:
     product: Product
     available_stock: int
+
+    @property
+    def manual_stock(self) -> int | None:
+        return self.product.manual_stock
+
+    @property
+    def effective_price(self) -> int:
+        return effective_unit_price(self.product)[0]
+
+    @property
+    def is_on_sale(self) -> bool:
+        return effective_unit_price(self.product)[1]
+
+    @property
+    def is_purchasable(self) -> bool:
+        if not is_product_available_now(self.product):
+            return False
+        mode = DeliveryMode(self.product.delivery_mode)
+        if mode == DeliveryMode.AUTO_STOCK:
+            return self.available_stock > 0
+        if mode == DeliveryMode.MANUAL:
+            return self.product.manual_stock is None or int(self.product.manual_stock) > 0
+        return (
+            self.available_stock > 0
+            or self.product.manual_stock is None
+            or int(self.product.manual_stock) > 0
+        )
 
 
 @dataclass(slots=True)
@@ -69,6 +126,12 @@ class CheckoutPreview:
     has_sufficient_balance: bool
     shortfall: int
     coupon_code: str | None
+    base_price: int = 0
+    is_on_sale: bool = False
+    sale_ends_at: datetime | None = None
+    available_until: datetime | None = None
+    manual_stock: int | None = None
+    coupon_expires_at: datetime | None = None
 
 
 @dataclass(slots=True)
@@ -100,7 +163,7 @@ class RefundResult:
 
 
 class ShopService:
-    """Manages VPN & Gemini products, encrypted inventory stock, checkout, fulfillment, and refunds."""
+    """Manages VPN & Premium products, encrypted inventory, numeric manual capacity, timers, and refunds."""
 
     def __init__(
         self,
@@ -123,6 +186,10 @@ class ShopService:
         delivery_mode: DeliveryMode = DeliveryMode.AUTO_OR_MANUAL,
         duration_days: int | None = None,
         traffic_gb: int | None = None,
+        manual_stock: int | None = None,
+        available_until: datetime | None = None,
+        sale_price_toman: int | None = None,
+        sale_ends_at: datetime | None = None,
         sort_order: int = 100,
     ) -> Product:
         if not self.settings.is_admin(admin_id):
@@ -130,12 +197,28 @@ class ShopService:
 
         clean_title = validate_text(title, min_len=2, max_len=150, allow_newlines=False, field_name="عنوان محصول")
         clean_desc = validate_text(description, min_len=1, max_len=1000, allow_newlines=True, field_name="توضیحات محصول")
-        if not isinstance(price_toman, int) or price_toman < 1_000 or price_toman > 500_000_000:
+        if isinstance(price_toman, bool) or not isinstance(price_toman, int) or price_toman < 1_000 or price_toman > 500_000_000:
             raise ValidationError("❌ قیمت محصول باید بین ۱٬۰۰۰ تا ۵۰۰٬۰۰۰٬۰۰۰ تومان باشد.")
-        if duration_days is not None and (duration_days < 1 or duration_days > 3650):
+        if duration_days is not None and (isinstance(duration_days, bool) or not isinstance(duration_days, int) or duration_days < 1 or duration_days > 3650):
             raise ValidationError("❌ مدت اعتبار محصول نامعتبر است.")
-        if traffic_gb is not None and (traffic_gb < 1 or traffic_gb > 100_000):
+        if traffic_gb is not None and (isinstance(traffic_gb, bool) or not isinstance(traffic_gb, int) or traffic_gb < 1 or traffic_gb > 100_000):
             raise ValidationError("❌ حجم محصول نامعتبر است.")
+        if manual_stock is not None and (isinstance(manual_stock, bool) or not isinstance(manual_stock, int) or manual_stock < 0 or manual_stock > 1_000_000):
+            raise ValidationError("❌ ظرفیت عددی دستی باید بین ۰ تا ۱٬۰۰۰٬۰۰۰ عدد باشد.")
+
+        now = utcnow()
+        clean_avail_until = _as_utc(available_until) if available_until is not None else None
+        if clean_avail_until is not None and clean_avail_until <= now:
+            raise ValidationError("❌ زمان پایان موجودی محصول باید در آینده باشد.")
+
+        clean_sale_ends = _as_utc(sale_ends_at) if sale_ends_at is not None else None
+        if (sale_price_toman is None) != (clean_sale_ends is None):
+            raise ValidationError("❌ برای تخفیف تایمردار باید هم قیمت تخفیف‌خورده و هم زمان پایان مشخص شود.")
+        if sale_price_toman is not None and clean_sale_ends is not None:
+            if isinstance(sale_price_toman, bool) or not isinstance(sale_price_toman, int) or sale_price_toman < 1_000 or sale_price_toman >= price_toman:
+                raise ValidationError("❌ قیمت تخفیف‌خورده باید حداقل ۱٬۰۰۰ تومان و کمتر از قیمت اصلی محصول باشد.")
+            if clean_sale_ends <= now:
+                raise ValidationError("❌ زمان پایان تخفیف تایمردار باید در آینده باشد.")
 
         async with self.db.write_transaction() as session:
             product = Product(
@@ -143,6 +226,10 @@ class ShopService:
                 title=clean_title,
                 description=clean_desc,
                 price_toman=price_toman,
+                sale_price_toman=sale_price_toman,
+                sale_ends_at=clean_sale_ends,
+                available_until=clean_avail_until,
+                manual_stock=manual_stock,
                 duration_days=duration_days,
                 traffic_gb=traffic_gb,
                 delivery_mode=delivery_mode.value,
@@ -160,10 +247,55 @@ class ShopService:
                 details={
                     "category": category.value,
                     "price_toman": price_toman,
+                    "manual_stock": manual_stock,
                     "delivery_mode": delivery_mode.value,
                 },
             )
             return product
+
+    async def seed_default_premium_pack(self, *, admin_id: int) -> int:
+        """Admin-only idempotent helper to add ChatGPT Plus, Canva Pro, Muse Pro, and Grok if missing."""
+        if not self.settings.is_admin(admin_id):
+            raise AuthorizationError()
+
+        async with self.db.write_transaction() as session:
+            existing_titles = set(
+                (
+                    await session.scalars(
+                        select(Product.title).where(Product.category == ProductCategory.PREMIUM.value)
+                    )
+                ).all()
+            )
+            added = 0
+            for item in DEFAULT_PREMIUM_PACK:
+                title = str(item["title"])
+                if title in existing_titles:
+                    continue
+                session.add(
+                    Product(
+                        category=ProductCategory.PREMIUM.value,
+                        title=title,
+                        description=str(item["description"]),
+                        price_toman=int(item["price_toman"]),
+                        duration_days=int(item["duration_days"]),
+                        traffic_gb=None,
+                        manual_stock=int(item["manual_stock"]),
+                        delivery_mode=str(item["delivery_mode"]),
+                        is_active=True,
+                        sort_order=int(item["sort_order"]),
+                    )
+                )
+                added += 1
+            await session.flush()
+            await record_audit(
+                session,
+                actor_id=admin_id,
+                action="PREMIUM_PACK_SEEDED",
+                target_type="product",
+                target_id="premium_pack",
+                details={"added_count": added},
+            )
+            return added
 
     async def get_product(self, product_id: int) -> ProductWithStock:
         """Fetch a single product along with its available encrypted stock count."""
@@ -196,8 +328,12 @@ class ShopService:
         traffic_gb: int | None | Any = _UNSET,
         delivery_mode: DeliveryMode | Any = _UNSET,
         is_active: bool | Any = _UNSET,
+        manual_stock: int | None | Any = _UNSET,
+        available_until: datetime | None | Any = _UNSET,
+        sale_price_toman: int | None | Any = _UNSET,
+        sale_ends_at: datetime | None | Any = _UNSET,
     ) -> Product:
-        """Update any combination of fields on an existing VPN or Gemini product (admin-only)."""
+        """Update any combination of fields (including numeric manual stock & timers) on a product."""
         if not self.settings.is_admin(admin_id):
             raise AuthorizationError()
         if product_id <= 0:
@@ -217,15 +353,15 @@ class ShopService:
             )
             changed["description_len"] = len(clean_desc)
         if price_toman is not _UNSET:
-            if not isinstance(price_toman, int) or price_toman < 1_000 or price_toman > 500_000_000:
+            if isinstance(price_toman, bool) or not isinstance(price_toman, int) or price_toman < 1_000 or price_toman > 500_000_000:
                 raise ValidationError("❌ قیمت محصول باید بین ۱٬۰۰۰ تا ۵۰۰٬۰۰۰٬۰۰۰ تومان باشد.")
             changed["price_toman"] = price_toman
         if duration_days is not _UNSET:
-            if duration_days is not None and (not isinstance(duration_days, int) or duration_days < 1 or duration_days > 3650):
+            if duration_days is not None and (isinstance(duration_days, bool) or not isinstance(duration_days, int) or duration_days < 1 or duration_days > 3650):
                 raise ValidationError("❌ مدت اعتبار باید بین ۱ تا ۳۶۵۰ روز (یا ۰ برای نامحدود) باشد.")
             changed["duration_days"] = duration_days
         if traffic_gb is not _UNSET:
-            if traffic_gb is not None and (not isinstance(traffic_gb, int) or traffic_gb < 1 or traffic_gb > 100_000):
+            if traffic_gb is not None and (isinstance(traffic_gb, bool) or not isinstance(traffic_gb, int) or traffic_gb < 1 or traffic_gb > 100_000):
                 raise ValidationError("❌ حجم ترافیک باید بین ۱ تا ۱۰۰٬۰۰۰ گیگابایت (یا ۰ برای نامحدود) باشد.")
             changed["traffic_gb"] = traffic_gb
         if delivery_mode is not _UNSET:
@@ -234,6 +370,45 @@ class ShopService:
             changed["delivery_mode"] = delivery_mode.value
         if is_active is not _UNSET:
             changed["is_active"] = bool(is_active)
+        if manual_stock is not _UNSET:
+            if manual_stock is not None and (isinstance(manual_stock, bool) or not isinstance(manual_stock, int) or manual_stock < 0 or manual_stock > 1_000_000):
+                raise ValidationError("❌ ظرفیت عددی دستی باید بین ۰ تا ۱٬۰۰۰٬۰۰۰ عدد (یا نامحدود) باشد.")
+            changed["manual_stock"] = manual_stock
+
+        now = utcnow()
+        clean_avail_until: Any = _UNSET
+        if available_until is not _UNSET:
+            if available_until is None:
+                clean_avail_until = None
+                changed["available_until"] = None
+            else:
+                dt_avail = _as_utc(available_until)
+                if dt_avail <= now:
+                    raise ValidationError("❌ زمان پایان موجودی محصول باید در آینده باشد.")
+                clean_avail_until = dt_avail
+                changed["available_until"] = dt_avail.isoformat()
+
+        sale_touched = sale_price_toman is not _UNSET or sale_ends_at is not _UNSET
+        clean_sale_price: Any = _UNSET
+        clean_sale_ends: Any = _UNSET
+        if sale_touched:
+            if sale_price_toman is None or sale_ends_at is None:
+                # Clearing flash sale clears both columns cleanly
+                clean_sale_price = None
+                clean_sale_ends = None
+                changed["sale_cleared"] = True
+            else:
+                if sale_price_toman is _UNSET or sale_ends_at is _UNSET:
+                    raise ValidationError("❌ برای ثبت تخفیف تایمردار هم قیمت تخفیف‌خورده و هم زمان پایان لازم است.")
+                if isinstance(sale_price_toman, bool) or not isinstance(sale_price_toman, int) or sale_price_toman < 1_000:
+                    raise ValidationError("❌ قیمت تخفیف‌خورده باید حداقل ۱٬۰۰۰ تومان باشد.")
+                dt_sale = _as_utc(sale_ends_at)
+                if dt_sale <= now:
+                    raise ValidationError("❌ زمان پایان تخفیف تایمردار باید در آینده باشد.")
+                clean_sale_price = sale_price_toman
+                clean_sale_ends = dt_sale
+                changed["sale_price_toman"] = sale_price_toman
+                changed["sale_ends_at"] = dt_sale.isoformat()
 
         if not changed:
             raise ValidationError("❌ هیچ تغییری برای اعمال ارسال نشده است.")
@@ -242,12 +417,23 @@ class ShopService:
             product = await session.get(Product, product_id)
             if product is None:
                 raise NotFoundError("❌ محصول یافت نشد.")
+
+            target_base_price = int(price_toman) if price_toman is not _UNSET else int(product.price_toman)
+            if clean_sale_price is not _UNSET and clean_sale_price is not None and clean_sale_price >= target_base_price:
+                raise ValidationError(
+                    f"❌ قیمت تخفیف‌خورده ({clean_sale_price:,} ت) باید کمتر از قیمت اصلی محصول ({target_base_price:,} ت) باشد."
+                )
+
             if clean_title is not _UNSET:
                 product.title = clean_title
             if clean_desc is not _UNSET:
                 product.description = clean_desc
             if price_toman is not _UNSET:
                 product.price_toman = price_toman
+                # Clear stale flash sale if new base price dropped at or below old sale price
+                if not sale_touched and product.sale_price_toman is not None and int(product.sale_price_toman) >= price_toman:
+                    product.sale_price_toman = None
+                    product.sale_ends_at = None
             if duration_days is not _UNSET:
                 product.duration_days = duration_days
             if traffic_gb is not _UNSET:
@@ -256,6 +442,13 @@ class ShopService:
                 product.delivery_mode = delivery_mode.value
             if is_active is not _UNSET:
                 product.is_active = bool(is_active)
+            if manual_stock is not _UNSET:
+                product.manual_stock = manual_stock
+            if clean_avail_until is not _UNSET:
+                product.available_until = clean_avail_until
+            if sale_touched:
+                product.sale_price_toman = clean_sale_price
+                product.sale_ends_at = clean_sale_ends
             product.updated_at = utcnow()
 
             await record_audit(
@@ -321,6 +514,9 @@ class ShopService:
                 raise NotFoundError("❌ محصول یافت نشد.")
             old_price = int(product.price_toman)
             product.price_toman = new_price_toman
+            if product.sale_price_toman is not None and int(product.sale_price_toman) >= new_price_toman:
+                product.sale_price_toman = None
+                product.sale_ends_at = None
             product.updated_at = utcnow()
             await record_audit(
                 session,
@@ -428,7 +624,8 @@ class ShopService:
         category: ProductCategory | None = None,
         active_only: bool = True,
     ) -> list[ProductWithStock]:
-        """List products with real-time available stock counts."""
+        """List products with real-time available stock counts (filtering expired availability timers when active_only)."""
+        now = utcnow()
         async with self.db.session() as session:
             stmt = select(Product)
             if category is not None:
@@ -438,6 +635,8 @@ class ShopService:
             stmt = stmt.order_by(Product.sort_order.asc(), Product.id.asc())
 
             products = list((await session.scalars(stmt)).all())
+            if active_only:
+                products = [p for p in products if is_product_available_now(p, now=now)]
             if not products:
                 return []
 
@@ -465,7 +664,8 @@ class ShopService:
         product_id: int,
         coupon_code: str | None = None,
     ) -> CheckoutPreview:
-        """Compute exact price, discount, delivery mode, and live balance check before checkout."""
+        """Compute exact price, flash-sale timer, availability timer, manual capacity, discount, and balance."""
+        now = utcnow()
         async with self.db.session() as session:
             user = await session.get(User, user_id)
             if user is None:
@@ -476,6 +676,8 @@ class ShopService:
             product = await session.get(Product, product_id)
             if product is None or not product.is_active:
                 raise NotFoundError("❌ محصول مورد نظر یافت نشد یا غیرفعال شده است.")
+            if not is_product_available_now(product, now=now):
+                raise OutOfStockError("⏳ مهلت فروش این محصول به پایان رسیده است.")
 
             stock_count = (
                 await session.scalar(
@@ -495,10 +697,20 @@ class ShopService:
                 if mode == DeliveryMode.AUTO_STOCK or (mode == DeliveryMode.AUTO_OR_MANUAL and stock_count > 0)
                 else DeliveryMode.MANUAL
             )
+            if (
+                expected_mode == DeliveryMode.MANUAL
+                and product.manual_stock is not None
+                and int(product.manual_stock) <= 0
+            ):
+                raise OutOfStockError(
+                    "❌ ظرفیت موجود این محصول (فعالسازی روی ایمیل) به پایان رسیده است."
+                )
 
-            unit_price = int(product.price_toman)
+            base_price = int(product.price_toman)
+            unit_price, is_on_sale = effective_unit_price(product, now=now)
             discount = 0
             applied_code: str | None = None
+            coupon_expires_at: datetime | None = None
             if coupon_code:
                 coupon, discount = await validate_and_price_coupon_in_tx(
                     session,
@@ -509,6 +721,7 @@ class ShopService:
                     unit_price=unit_price,
                 )
                 applied_code = coupon.code
+                coupon_expires_at = coupon.expires_at
 
             final_price = unit_price - discount
             current_balance = int(user.balance)
@@ -525,6 +738,12 @@ class ShopService:
                 has_sufficient_balance=current_balance >= final_price,
                 shortfall=shortfall,
                 coupon_code=applied_code,
+                base_price=base_price,
+                is_on_sale=is_on_sale,
+                sale_ends_at=product.sale_ends_at if is_on_sale else None,
+                available_until=product.available_until,
+                manual_stock=product.manual_stock,
+                coupon_expires_at=coupon_expires_at,
             )
 
     async def purchase_product(
@@ -537,7 +756,7 @@ class ShopService:
         buyer_email: str | None = None,
         expected_final_price: int | None = None,
     ) -> PurchaseResult:
-        """Atomically verify balance, buyer email, price consistency, coupon, stock, and create order."""
+        """Atomically verify balance, email, timers, manual capacity, price consistency, coupon, and stock."""
         if product_id <= 0:
             raise NotFoundError("❌ این محصول در دسترس نیست یا غیرفعال شده است.")
         clean_note = (
@@ -565,9 +784,16 @@ class ShopService:
             if explicit_email and user.email != explicit_email:
                 user.email = explicit_email
 
-            product = await session.get(Product, product_id)
+            prod_stmt = select(Product).where(Product.id == product_id)
+            if not self.db.is_sqlite:
+                prod_stmt = prod_stmt.with_for_update()
+            product = await session.scalar(prod_stmt)
             if product is None or not product.is_active:
                 raise NotFoundError("❌ این محصول در دسترس نیست یا غیرفعال شده است.")
+
+            now = utcnow()
+            if not is_product_available_now(product, now=now):
+                raise OutOfStockError("⏳ مهلت فروش این محصول به پایان رسیده است.")
 
             mode = DeliveryMode(product.delivery_mode)
             claimed_item: InventoryItem | None = None
@@ -594,7 +820,13 @@ class ShopService:
                 else:
                     delivery_mode_used = DeliveryMode.MANUAL
 
-            unit_price = int(product.price_toman)
+            if delivery_mode_used == DeliveryMode.MANUAL and product.manual_stock is not None:
+                if int(product.manual_stock) <= 0:
+                    raise OutOfStockError(
+                        "❌ ظرفیت موجود این محصول (فعالسازی روی ایمیل) به پایان رسیده است."
+                    )
+
+            unit_price, _ = effective_unit_price(product, now=now)
             discount = 0
             coupon = None
             if coupon_code:
@@ -624,7 +856,11 @@ class ShopService:
                 actor_id=user_id,
             )
 
-            now = utcnow()
+            # Atomically reserve numeric manual capacity slot for email-activated items
+            if delivery_mode_used == DeliveryMode.MANUAL and product.manual_stock is not None:
+                product.manual_stock = int(product.manual_stock) - 1
+                product.updated_at = now
+
             order = Order(
                 user_id=user_id,
                 product_id=product.id,
@@ -787,10 +1023,24 @@ class ShopService:
             if order.status == OrderStatus.REFUNDED.value:
                 raise StateTransitionError(f"⚠️ مبلغ سفارش #{order.id} قبلاً بازگردانده شده است.")
 
+            prev_status = order.status
             order.status = OrderStatus.REFUNDED.value
             order.refunded_by = admin_id
             order.refunded_at = utcnow()
             order.refund_reason = clean_reason
+
+            # Restore manual capacity slot if this manual order was NOT yet fulfilled
+            if (
+                prev_status == OrderStatus.PENDING_FULFILLMENT.value
+                and order.delivery_mode_used == DeliveryMode.MANUAL.value
+            ):
+                prod_stmt = select(Product).where(Product.id == order.product_id)
+                if not self.db.is_sqlite:
+                    prod_stmt = prod_stmt.with_for_update()
+                product = await session.scalar(prod_stmt)
+                if product is not None and product.manual_stock is not None:
+                    product.manual_stock = int(product.manual_stock) + 1
+                    product.updated_at = utcnow()
 
             _, tx = await apply_balance_delta(
                 session,

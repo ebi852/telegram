@@ -33,7 +33,9 @@ class UserGender(StrEnum):
 
 class ProductCategory(StrEnum):
     VPN = "VPN"
-    GEMINI = "GEMINI"
+    PREMIUM = "PREMIUM"
+    # Backwards-compatible alias for legacy references (maps to PREMIUM)
+    GEMINI = "PREMIUM"
 
 
 class DeliveryMode(StrEnum):
@@ -185,6 +187,14 @@ class Product(Base):
     __tablename__ = "products"
     __table_args__ = (
         CheckConstraint("price_toman > 0", name="ck_product_price_positive"),
+        CheckConstraint(
+            "manual_stock IS NULL OR manual_stock >= 0",
+            name="ck_product_manual_stock_non_negative",
+        ),
+        CheckConstraint(
+            "sale_price_toman IS NULL OR sale_price_toman > 0",
+            name="ck_product_sale_price_positive",
+        ),
         Index("ix_product_category_active", "category", "is_active"),
     )
 
@@ -193,8 +203,12 @@ class Product(Base):
     title: Mapped[str] = mapped_column(String(160), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     price_toman: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    sale_price_toman: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    sale_ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    available_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     duration_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
     traffic_gb: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    manual_stock: Mapped[int | None] = mapped_column(Integer, nullable=True)
     delivery_mode: Mapped[str] = mapped_column(String(24), nullable=False, default=DeliveryMode.AUTO_OR_MANUAL.value)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

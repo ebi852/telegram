@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import timedelta
 
 from aiogram import Bot, F, Router
 from aiogram.filters import Command
@@ -12,6 +13,7 @@ from aiogram.types import BufferedInputFile, CallbackQuery, Message
 from bot.core.exceptions import BotError
 from bot.core.validators import (
     escape_html,
+    format_remaining_timer,
     format_toman,
     parse_non_negative_int,
     parse_positive_int,
@@ -26,9 +28,14 @@ from bot.db.models import (
     ProductCategory,
     TicketStatus,
     User,
+    utcnow,
 )
 from bot.services.container import ServiceContainer
-from bot.services.shop_service import ProductWithStock
+from bot.services.shop_service import (
+    ProductWithStock,
+    effective_unit_price,
+    is_product_available_now,
+)
 from bot.services.user_service import UserService
 from bot.telegram.callbacks import AdminCB
 from bot.telegram.keyboards import (
@@ -65,25 +72,50 @@ async def _safe_edit_or_send(callback: CallbackQuery, text: str, reply_markup=No
 def _render_product_card(item: ProductWithStock) -> str:
     p = item.product
     icon = "🛡️" if p.category == ProductCategory.VPN.value else "✨"
-    status_label = "🟢 فعال (قابل خرید)" if p.is_active else "🔴 غیرفعال (مخفی)"
+    avail_now = is_product_available_now(p)
+    if not p.is_active:
+        status_label = "🔴 غیرفعال (مخفی)"
+    elif not avail_now:
+        status_label = "⏳ منقضی‌شده (تایمر موجودی به پایان رسیده)"
+    else:
+        status_label = "🟢 فعال (قابل خرید)"
+
     mode_labels = {
         DeliveryMode.AUTO_STOCK.value: "⚡ خودکار از انبار",
-        DeliveryMode.MANUAL.value: "👨‍💻 تحویل دستی ادمین",
+        DeliveryMode.MANUAL.value: "👨‍💻 تحویل دستی / فعالسازی روی ایمیل",
         DeliveryMode.AUTO_OR_MANUAL.value: "🔄 ترکیبی (خودکار سپس دستی)",
     }
     days_str = f"{p.duration_days} روز" if p.duration_days else "نامحدود / بدون محدودیت"
+    unit_price, is_sale = effective_unit_price(p)
+    manual_cap_str = f"{p.manual_stock} عدد" if p.manual_stock is not None else "نامحدود"
+
     lines = [
         f"{icon} <b>مدیریت محصول #{p.id}</b> ({escape_html(p.category)})\n",
         f"• وضعیت: {status_label}",
         f"• عنوان: <b>{escape_html(p.title)}</b>",
-        f"• قیمت: <b>{format_toman(int(p.price_toman))}</b>",
-        f"• روش تحویل: {mode_labels.get(p.delivery_mode, escape_html(p.delivery_mode))}",
-        f"• مدت اعتبار: {days_str}",
+        f"• قیمت اصلی: <b>{format_toman(int(p.price_toman))}</b>",
     ]
+    if is_sale:
+        sale_timer = format_remaining_timer(p.sale_ends_at) or "—"
+        lines.append(
+            f"• 🔥 تخفیف تایمردار فعال: <b>{format_toman(unit_price)}</b> (⏳ {sale_timer})"
+        )
+    if p.available_until is not None:
+        avail_timer = format_remaining_timer(p.available_until)
+        lines.append(
+            f"• ⏳ تایمر موجودی محصول: <b>{avail_timer or 'منقضی‌شده'}</b>"
+        )
+    lines.extend(
+        [
+            f"• روش تحویل: {mode_labels.get(p.delivery_mode, escape_html(p.delivery_mode))}",
+            f"• مدت اعتبار: {days_str}",
+        ]
+    )
     if p.category == ProductCategory.VPN.value:
         gb_str = f"{p.traffic_gb} گیگابایت" if p.traffic_gb else "نامحدود"
         lines.append(f"• حجم ترافیک: {gb_str}")
-    lines.append(f"• موجودی آماده انبار (رمزنگاری‌شده): <b>{item.available_stock} عدد</b>")
+    lines.append(f"• موجودی آماده انبار (لینک/کانفیگ رمزنگاری‌شده): <b>{item.available_stock} عدد</b>")
+    lines.append(f"• ظرفیت عددی دستی (فعالسازی روی ایمیل): <b>{manual_cap_str}</b>")
     lines.append(f"\n📄 توضیحات:\n<i>{escape_html(p.description)}</i>")
     return "\n".join(lines)
 
@@ -423,7 +455,7 @@ async def cb_fulfill_order_start(
     if callback.message:
         await callback.message.answer(
             f"📨 اطلاعات تحویل سفارش <code>#{callback_data.target_id}</code> را ارسال کنید "
-            f"(کانفیگ VPN یا جزئیات فعالسازی/اکانت Gemini):",
+            f"(کانفیگ VPN یا جزئیات فعالسازی اکانت پرمیوم روی ایمیل مشتری):",
             reply_markup=cancel_flow_keyboard(),
         )
 
@@ -547,7 +579,7 @@ async def msg_refund_order_reason(
 # -------------------- Encrypted Inventory & Product Management --------------------
 
 
-@router.callback_query(AdminCB.filter(F.action.in_({"manage_vpn", "manage_gemini"})))
+@router.callback_query(AdminCB.filter(F.action.in_({"manage_vpn", "manage_premium", "manage_gemini"})))
 async def cb_manage_category_products(
     callback: CallbackQuery,
     callback_data: AdminCB,
@@ -558,22 +590,51 @@ async def cb_manage_category_products(
     if not await _ensure_admin_cb(callback, services, is_admin):
         return
     await state.clear()
-    category = ProductCategory.VPN if callback_data.action == "manage_vpn" else ProductCategory.GEMINI
+    category = ProductCategory.VPN if callback_data.action == "manage_vpn" else ProductCategory.PREMIUM
     items = await services.shop.list_products(category=category, active_only=False)
     await callback.answer()
     header = (
         "🛡️ <b>مدیریت و بروزرسانی سرویس‌های VPN</b>\n\n"
-        "برای ویرایش قیمت، حجم، مدت، عنوان، روش تحویل یا افزودن/تعویض کانفیگ‌های انبار روی هر سرویس بزنید، یا سرویس جدید بسازید:"
+        "برای ویرایش قیمت، حجم، مدت، تایمر، ظرفیت عددی یا افزودن کانفیگ روی هر سرویس بزنید، یا سرویس جدید بسازید:"
         if category == ProductCategory.VPN
         else (
-            "✨ <b>مدیریت و افزودن آیتم‌های Gemini</b>\n\n"
-            "برای اضافه کردن آیتم جدید Gemini یا ویرایش و شارژ انبار آیتم‌های فعلی از گزینه‌های زیر استفاده کنید:"
+            "✨ <b>مدیریت اکانت‌های پرمیوم (ChatGPT، Canva، Muse، Grok و ...)</b>\n\n"
+            "برای افزودن اکانت جدید، تنظیم ظرفیت عددی ایمیلی، تایمر موجودی و تخفیف تایمردار از گزینه‌های زیر استفاده کنید:"
         )
     )
     await _safe_edit_or_send(
         callback,
         header,
         reply_markup=admin_category_products_keyboard(items, category=category),
+    )
+
+
+@router.callback_query(AdminCB.filter(F.action == "seed_premium_pack"))
+async def cb_seed_premium_pack(
+    callback: CallbackQuery,
+    services: ServiceContainer,
+    db_user: User,
+    is_admin: bool,
+) -> None:
+    if not await _ensure_admin_cb(callback, services, is_admin):
+        return
+    try:
+        added = await services.shop.seed_default_premium_pack(admin_id=db_user.id)
+    except BotError as exc:
+        await callback.answer(exc.user_message[:200], show_alert=True)
+        return
+    items = await services.shop.list_products(category=ProductCategory.PREMIUM, active_only=False)
+    alert_msg = (
+        f"✅ {added} اکانت پرمیوم (ChatGPT / Canva / Muse / Grok) اضافه شد!"
+        if added > 0
+        else "ℹ️ تمام اکانت‌های پک پرمیوم (ChatGPT، Canva، Muse، Grok) از قبل ثبت شده‌اند."
+    )
+    await callback.answer(alert_msg, show_alert=True)
+    await _safe_edit_or_send(
+        callback,
+        "✨ <b>مدیریت اکانت‌های پرمیوم (ChatGPT، Canva، Muse، Grok و ...)</b>\n\n"
+        "برای ویرایش قیمت، ظرفیت عددی ایمیلی، تایمر موجودی یا تخفیف تایمردار روی هر اکانت بزنید:",
+        reply_markup=admin_category_products_keyboard(items, category=ProductCategory.PREMIUM),
     )
 
 
@@ -719,6 +780,22 @@ async def cb_edit_product_field_start(
         "desc": "📄 توضیحات جدید محصول را ارسال کنید:",
         "days": "⏱️ مدت اعتبار جدید را به <b>روز</b> وارد کنید (یا <code>0</code> برای نامحدود):",
         "gb": "📶 حجم ترافیک جدید را به <b>گیگابایت</b> وارد کنید (یا <code>0</code> برای نامحدود):",
+        "manual_stock": (
+            "🔢 <b>تنظیم ظرفیت عددی (برای اکانت‌های فعالسازی روی ایمیل)</b>\n\n"
+            "• یک عدد وارد کنید (مثلاً <code>15</code> برای ۱۵ ظرفیت، یا <code>0</code> برای ناموجود کردن).\n"
+            "• برای حالت نامحدود، کلمه <code>نامحدود</code> یا <code>-</code> را ارسال کنید:"
+        ),
+        "avail_timer": (
+            "⏳ <b>تنظیم تایمر موجود بودن محصول</b>\n\n"
+            "• تعداد <b>ساعت</b> باقی‌مانده تا پایان فروش این محصول را وارد کنید (مثلاً <code>24</code> برای ۲۴ ساعت یا <code>72</code> برای ۳ روز).\n"
+            "• برای حذف تایمر و دائمی کردن موجودی، عدد <code>0</code> را بفرستید:"
+        ),
+        "sale_timer": (
+            "🔥 <b>تنظیم تخفیف تایمردار (فروش ویژه) برای این محصول</b>\n\n"
+            "• به فرمت <code>قیمت_تخفیف_تومان | مدت_ساعت</code> ارسال کنید.\n"
+            "مثال: <code>390000 | 12</code> (قیمت ویژه ۳۹۰ هزار تومان به مدت ۱۲ ساعت)\n"
+            "• برای لغو تخفیف تایمردار، عدد <code>0</code> را بفرستید:"
+        ),
     }
     field = callback_data.extra
     if field not in prompts:
@@ -769,6 +846,51 @@ async def msg_edit_product_value(
                 product_id=product_id,
                 traffic_gb=gb if gb > 0 else None,
             )
+        elif field == "manual_stock":
+            if raw.lower() in {"-", "none", "unlimited", "نامحدود"}:
+                cap_val = None
+            else:
+                cap_val = parse_non_negative_int(raw, max_value=1_000_000, field_name="ظرفیت عددی دستی")
+            await services.shop.update_product(
+                admin_id=db_user.id,
+                product_id=product_id,
+                manual_stock=cap_val,
+            )
+        elif field == "avail_timer":
+            hours = parse_non_negative_int(raw, max_value=8760, field_name="مدت موجودی (ساعت)")
+            await services.shop.update_product(
+                admin_id=db_user.id,
+                product_id=product_id,
+                available_until=(utcnow() + timedelta(hours=hours)) if hours > 0 else None,
+            )
+        elif field == "sale_timer":
+            if raw in {"0", "۰", "-", "off", "لغو"}:
+                await services.shop.update_product(
+                    admin_id=db_user.id,
+                    product_id=product_id,
+                    sale_price_toman=None,
+                    sale_ends_at=None,
+                )
+            else:
+                parts = [part.strip() for part in raw.split("|")]
+                if len(parts) != 2:
+                    await message.answer(
+                        "❌ فرمت نادرست است. مثال صحیح: <code>390000 | 12</code> (یا <code>0</code> برای لغو تخفیف).",
+                        reply_markup=cancel_flow_keyboard(),
+                    )
+                    return
+                sale_price = parse_positive_int(
+                    parts[0], min_value=1_000, max_value=500_000_000, field_name="قیمت تخفیف‌خورده"
+                )
+                sale_hours = parse_positive_int(
+                    parts[1], min_value=1, max_value=8760, field_name="مدت تخفیف (ساعت)"
+                )
+                await services.shop.update_product(
+                    admin_id=db_user.id,
+                    product_id=product_id,
+                    sale_price_toman=sale_price,
+                    sale_ends_at=utcnow() + timedelta(hours=sale_hours),
+                )
         else:
             await state.clear()
             await message.answer("❌ نشست ویرایش نامعتبر شد.", reply_markup=admin_menu_keyboard())
@@ -798,8 +920,11 @@ async def cb_wizard_start(
 ) -> None:
     if not await _ensure_admin_cb(callback, services, is_admin):
         return
+    raw_cat = callback_data.extra.upper()
+    if raw_cat == "GEMINI":
+        raw_cat = ProductCategory.PREMIUM.value
     try:
-        category = ProductCategory(callback_data.extra)
+        category = ProductCategory(raw_cat)
     except ValueError:
         await callback.answer("❌ دسته‌بندی نامعتبر است.", show_alert=True)
         return
@@ -808,11 +933,11 @@ async def cb_wizard_start(
     await state.update_data(wizard_category=category.value)
     await state.set_state(AdminStates.wizard_title)
     await callback.answer()
-    label = "سرویس VPN" if category == ProductCategory.VPN else "آیتم Gemini"
+    label = "سرویس VPN" if category == ProductCategory.VPN else "اکانت پرمیوم"
     example = (
         "مثلاً: VPN یک‌ماهه — ۵۰ گیگابایت آلمان"
         if category == ProductCategory.VPN
-        else "مثلاً: اشتراک Gemini Advanced یک‌ماهه اختصاصی"
+        else "مثلاً: اشتراک ChatGPT Plus / Canva Pro / Muse / Grok یک‌ماهه"
     )
     if callback.message:
         await callback.message.answer(
@@ -951,7 +1076,7 @@ async def msg_wizard_days(
         )
         return
 
-    # GEMINI product: finalize immediately
+    # PREMIUM product: finalize immediately
     try:
         product = await services.shop.create_product(
             admin_id=db_user.id,
@@ -972,8 +1097,8 @@ async def msg_wizard_days(
 
     await state.clear()
     await message.answer(
-        "✅ آیتم جدید Gemini با موفقیت اضافه شد!\n"
-        "می‌توانید همین الان موجودی انبارش را هم با دکمه زیر اضافه کنید:\n\n"
+        "✅ اکانت پرمیوم جدید با موفقیت اضافه شد!\n"
+        "می‌توانید همین الان ظرفیت عددی ایمیلی، تایمر موجودی، تخفیف تایمردار یا انبارش را از دکمه‌های زیر تنظیم کنید:\n\n"
         + _render_product_card(item),
         reply_markup=admin_product_manage_keyboard(item),
     )
@@ -1036,7 +1161,7 @@ async def cb_stock_products(
     await callback.answer()
     await _safe_edit_or_send(
         callback,
-        "➕ محصولی را که می‌خواهید موجودی (کانفیگ VPN یا اکانت Gemini) به آن اضافه کنید انتخاب نمایید:",
+        "➕ محصولی را که می‌خواهید موجودی (کانفیگ VPN یا لینک اکانت پرمیوم) به آن اضافه کنید انتخاب نمایید:",
         reply_markup=admin_stock_products_keyboard(items),
     )
 
@@ -1059,7 +1184,7 @@ async def cb_add_stock_pick(
         await callback.message.answer(
             "🔐 <b>افزودن موجودی رمزنگاری‌شده به انبار</b>\n\n"
             "• اگر هر آیتم تک‌خطی است (مثل لینک VLESS/VMess)، هر مورد را در یک خط جدا ارسال کنید.\n"
-            "• اگر آیتم‌ها چندخطی هستند (مثل مشخصات اکانت Gemini)، آن‌ها را با یک خط <code>---</code> از هم جدا کنید.\n\n"
+            "• اگر آیتم‌ها چندخطی هستند (مثل مشخصات اکانت پرمیوم)، آن‌ها را با یک خط <code>---</code> از هم جدا کنید.\n\n"
             "تمام موارد پیش از ذخیره در دیتابیس با Fernet رمزنگاری می‌شوند.",
             reply_markup=cancel_flow_keyboard(),
         )
@@ -1120,7 +1245,7 @@ async def cb_new_product(
             "🛍️ <b>افزودن محصول جدید</b>\n\n"
             "اطلاعات را در یک خط با جداکننده <code>|</code> ارسال کنید:\n"
             "<code>CATEGORY | عنوان | قیمت_تومان | DELIVERY_MODE | روز | حجم_گیگ | توضیحات</code>\n\n"
-            "• <b>CATEGORY</b>: <code>VPN</code> یا <code>GEMINI</code>\n"
+            "• <b>CATEGORY</b>: <code>VPN</code> یا <code>PREMIUM</code>\n"
             "• <b>DELIVERY_MODE</b>: <code>AUTO_STOCK</code> یا <code>MANUAL</code> یا <code>AUTO_OR_MANUAL</code>\n"
             "• برای فیلدهای اختیاری (روز / حجم) می‌توانید <code>0</code> بگذارید.\n\n"
             "مثال:\n"
@@ -1147,7 +1272,8 @@ async def msg_new_product_data(
         )
         return
     try:
-        category = ProductCategory(parts[0].upper())
+        cat_raw = parts[0].upper()
+        category = ProductCategory.PREMIUM if cat_raw == "GEMINI" else ProductCategory(cat_raw)
         title = parts[1]
         price = parse_positive_int(parts[2], min_value=1_000, max_value=500_000_000, field_name="قیمت")
         delivery_mode = DeliveryMode(parts[3].upper())

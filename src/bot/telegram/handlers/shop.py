@@ -9,7 +9,13 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 from bot.core.exceptions import BotError, ProfileIncompleteError
-from bot.core.validators import escape_html, format_toman, validate_email, validate_text
+from bot.core.validators import (
+    escape_html,
+    format_remaining_timer,
+    format_toman,
+    validate_email,
+    validate_text,
+)
 from bot.db.models import DeliveryMode, OrderStatus, ProductCategory, User
 from bot.services.container import ServiceContainer
 from bot.services.shop_service import CheckoutPreview
@@ -36,7 +42,7 @@ def _format_checkout_text(preview: CheckoutPreview, customer_note: str | None = 
     delivery_label = (
         "⚡ تحویل آنی خودکار (موجود در انبار)"
         if preview.expected_delivery_mode == DeliveryMode.AUTO_STOCK
-        else "👨‍💻 تحویل دستی سریع توسط ادمین پس از ثبت سفارش"
+        else "👨‍💻 فعالسازی روی ایمیل / تحویل سریع توسط ادمین"
     )
     lines = [
         f"{icon} <b>{escape_html(p.title)}</b>\n",
@@ -49,12 +55,30 @@ def _format_checkout_text(preview: CheckoutPreview, customer_note: str | None = 
     lines.append(f"• نحوه تحویل: {delivery_label}")
     if preview.available_stock > 0:
         lines.append(f"• موجودی آماده انبار: <b>{preview.available_stock} عدد</b>")
+    if preview.expected_delivery_mode == DeliveryMode.MANUAL and preview.manual_stock is not None:
+        lines.append(f"• ظرفیت باقی‌مانده (فعالسازی ایمیلی): <b>{preview.manual_stock} عدد</b>")
 
-    lines.append(f"\n💰 قیمت محصول: <b>{format_toman(preview.unit_price)}</b>")
+    avail_timer = format_remaining_timer(preview.available_until)
+    if avail_timer:
+        lines.append(f"⏳ <b>مهلت باقی‌مانده موجودی این محصول:</b> {avail_timer}")
+
+    if preview.is_on_sale:
+        lines.append(
+            f"\n🔥 <b>فروش ویژه تایمردار:</b> "
+            f"<s>{format_toman(preview.base_price)}</s> ⬅️ <b>{format_toman(preview.unit_price)}</b>"
+        )
+        sale_timer = format_remaining_timer(preview.sale_ends_at)
+        if sale_timer:
+            lines.append(f"⏱️ <b>زمان باقی‌مانده تخفیف:</b> {sale_timer}")
+    else:
+        lines.append(f"\n💰 قیمت محصول: <b>{format_toman(preview.unit_price)}</b>")
+
     if preview.coupon_code and preview.discount_amount > 0:
+        coupon_timer = format_remaining_timer(preview.coupon_expires_at)
+        timer_suffix = f" (⏳ {coupon_timer})" if coupon_timer else ""
         lines.append(
             f"🎟️ کد تخفیف <code>{escape_html(preview.coupon_code)}</code>: "
-            f"<b>-{format_toman(preview.discount_amount)}</b>"
+            f"<b>-{format_toman(preview.discount_amount)}</b>{timer_suffix}"
         )
         lines.append(f"💳 مبلغ قابل پرداخت: <b>{format_toman(preview.final_price)}</b>")
 
@@ -73,7 +97,7 @@ def _format_checkout_text(preview: CheckoutPreview, customer_note: str | None = 
     return "\n".join(lines)
 
 
-@router.callback_query(NavCB.filter(F.action.in_({"vpn", "gemini"})))
+@router.callback_query(NavCB.filter(F.action.in_({"vpn", "premium", "gemini"})))
 async def cb_category_catalog(
     callback: CallbackQuery,
     callback_data: NavCB,
@@ -81,12 +105,12 @@ async def cb_category_catalog(
     services: ServiceContainer,
 ) -> None:
     await state.clear()
-    category = ProductCategory.VPN if callback_data.action == "vpn" else ProductCategory.GEMINI
+    category = ProductCategory.VPN if callback_data.action == "vpn" else ProductCategory.PREMIUM
     items = await services.shop.list_products(category=category, active_only=True)
     await callback.answer()
 
     if not items:
-        label = "VPN" if category == ProductCategory.VPN else "اکانت Gemini"
+        label = "VPN" if category == ProductCategory.VPN else "اکانت‌های پرمیوم"
         text = f"📭 در حال حاضر پلن فعالی برای <b>{label}</b> ثبت نشده است."
         if callback.message:
             await callback.message.edit_text(text, reply_markup=back_home_keyboard())
@@ -95,7 +119,11 @@ async def cb_category_catalog(
     header = (
         "🛡️ <b>فروشگاه پلن‌های VPN</b>\nیک پلن را برای مشاهده جزئیات و خرید انتخاب کنید:"
         if category == ProductCategory.VPN
-        else "✨ <b>فروشگاه اشتراک و اکانت Gemini</b>\nیک پلن را برای مشاهده جزئیات و خرید انتخاب کنید:"
+        else (
+            "✨ <b>فروشگاه اکانت‌های پرمیوم</b>\n"
+            "شامل <b>ChatGPT Plus، Canva Pro، Muse Pro، Grok</b> و سرویس‌های ویژه\n"
+            "یک اکانت را برای مشاهده جزئیات، ظرفیت و تایمر تخفیف انتخاب کنید:"
+        )
     )
     if callback.message:
         try:
@@ -273,7 +301,7 @@ async def cb_add_note(
     await callback.answer()
     if callback.message:
         await callback.message.answer(
-            "📝 یادداشت سفارش خود را ارسال کنید (مثلاً ایمیل مورد نظر برای فعالسازی Gemini یا توضیحات سرویس):",
+            "📝 یادداشت سفارش خود را ارسال کنید (مثلاً توضیحات دلخواه برای فعالسازی اکانت پرمیوم روی ایمیل شما):",
             reply_markup=cancel_flow_keyboard(),
         )
 
